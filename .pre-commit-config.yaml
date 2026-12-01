@@ -10,7 +10,7 @@ ci:
 repos:
   # Ruff for linting and formatting
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.3
+    rev: v0.17.6
     hooks:
       # Run the linter
       - id: ruff
