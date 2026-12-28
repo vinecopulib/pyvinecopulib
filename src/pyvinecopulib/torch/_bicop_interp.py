@@ -39,8 +39,8 @@ from ._vinecop_batched import (
 #: that tensor's version counter; see ``InterpolationGrid2D._mass``.
 _MASS_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
 
-#: Above this grid side the passes below stay on the device: the launch
-#: overhead they save no longer outweighs moving the grid to the host.
+#: Above this grid side :func:`normalize_stack` stays on the device: the launch
+#: overhead it saves no longer outweighs moving the grids to the host.
 _HOST_NORMALIZE_MAX_M: int = 256
 
 _SQRT_2 = math.sqrt(2.0)
@@ -53,10 +53,11 @@ _NORMAL_GRID_Z_LIMIT: float = 3.25
 GRID_TYPES = ("normal", "linear")
 
 
-#: The passes that converge most grids before :func:`_newton_stack` takes
-#: over, where a pass gains little; and the most steps it takes. Both as in
-#: ``InterpolationGrid::normalize_margins``.
-_NEWTON_AFTER: int = 25
+#: The passes before :func:`_newton_stack` takes over, and the most steps it
+#: takes. ``InterpolationGrid::normalize_margins`` makes 25 passes first; the
+#: two finish on the same grid to rounding, and a fitted grid is within reach
+#: of Newton's method after a few.
+_NEWTON_AFTER: int = 5
 _NEWTON_STEPS: int = 50
 
 
@@ -270,6 +271,9 @@ def normalize_stack(
   by the stack can order differently; a grid and its transpose in one stack
   normalize to transposes of each other, bit for bit.
 
+  It runs on the host up to ``_HOST_NORMALIZE_MAX_M``: a few hundred launches
+  over a few thousand numbers cost an accelerator more than the round trip.
+
   Parameters
   ----------
   values : Tensor, shape (P, m, m), dtype float
@@ -286,7 +290,10 @@ def normalize_stack(
   Tensor, shape (P, m, m), dtype float
       The normalized grids.
   """
+  device = values.device
   values = values.clone()
+  if values.shape[-1] <= _HOST_NORMALIZE_MAX_M:
+    values, w = values.cpu(), w.cpu()
   exact = 8 * torch.finfo(values.dtype).eps
   rounding = 1e-12
   live = torch.ones(values.shape[0], dtype=torch.bool, device=values.device)
@@ -322,7 +329,7 @@ def normalize_stack(
     # differently and lose the equivariance
     scaled = values * (sr.unsqueeze(-1) * sc.unsqueeze(-2))
     values = torch.where(live[:, None, None], scaled, values)
-  return values
+  return values.to(device)
 
 
 def prefix_tables(
@@ -593,9 +600,8 @@ class InterpolationGrid2D(torch.nn.Module):
     it stops once the margins' residual is at machine precision or, already at
     the level of rounding, no longer shrinks. A grid left short of uniform
     margins is not a copula density: its masses are not probabilities, by as
-    much as the residual. Passes converge slowly under strong
-    dependence, so after the first few dozen :func:`_newton_stack` finishes,
-    in a handful of steps.
+    much as the residual. Passes converge slowly under strong dependence, so
+    after the first few :func:`_newton_stack` finishes, in a handful of steps.
 
     Args:
       max_iter: maximum number of rescaling passes; ``0`` leaves the values
@@ -604,17 +610,9 @@ class InterpolationGrid2D(torch.nn.Module):
     m = self.grid_points.shape[0]
     if max_iter < 1 or m < 2:
       return
-    # A storage grid is `m x m` with `m` in the tens, and this runs up to
-    # `max_iter` passes of a dozen reductions over it. On an accelerator that
-    # is a few hundred kernel launches to move a few thousand numbers, which
-    # costs far more than the arithmetic; below `_HOST_NORMALIZE_MAX_M` the
-    # round trip to the host is cheaper than the launches it saves.
-    values, w = self.values, self.trap_weights
-    on_host = values.device.type != "cpu" and m <= _HOST_NORMALIZE_MAX_M
-    if on_host:
-      values, w = values.cpu(), w.cpu()
-    out = normalize_stack(values.unsqueeze(0), w, max_iter)[0]
-    self.values.copy_(out.to(self.values.device))
+    self.values.copy_(
+      normalize_stack(self.values.unsqueeze(0), self.trap_weights, max_iter)[0]
+    )
 
   @torch.no_grad()
   def _cell_index(self, u: Tensor) -> Tensor:

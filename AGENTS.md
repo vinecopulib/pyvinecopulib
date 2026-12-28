@@ -1865,9 +1865,11 @@ Key surface:
   backing `TorchTllBicop`; **internal** (not re-exported). Margin
   normalization uses Sinkhorn iterations to drive marginals to uniform, run
   to convergence as `InterpolationGrid` runs them: a flipped pair evaluates as
-  the original only to within the residual left. After 25 passes Newton's
+  the original only to within the residual left. After a few passes Newton's
   method on the row and column scalings finishes, as upstream's does, since
-  under strong dependence the passes alone need thousands. Both lanes keep the
+  under strong dependence the passes alone need thousands. It takes over
+  sooner than upstream's, on the same grid to rounding, and the whole of it
+  runs on the host, where a few thousand numbers belong. Both lanes keep the
   normalization transposition-equivariant bit for bit: a pass and a Newton step
   each treat rows and columns alike, so a grid and its transpose normalize to
   transposes of each other. A Newton step pins one scaling per block of the
