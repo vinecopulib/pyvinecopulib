@@ -51,25 +51,19 @@ class FitControlsTorchBicop:
       their time on -- measured at ``n = 200000``, ``"linear"`` is 1.35x on
       ``pdf`` and within 1.05x on ``cdf`` / ``hfunc*`` / ``hinv*``.
   compile_fit : bool, default=False
-      *TLL only.* Fuse the bandwidth search's per-pass body with
-      ``torch.compile``. The pass is 39 kernel launches over tensors small
-      enough that the arithmetic is invisible even at ``n = 30000``, so
-      fusing it roughly halves a pair fit: measured 2.0x end to end at
-      ``n = 500``, 1.6x at 5000, 1.4x at 10000, tapering to 1.04x at 30000
-      and never below 1.
+      *TLL only.* Fuse each round of the bandwidth search with
+      ``torch.compile``. On a GPU that halves the search up to ``n = 5000``,
+      which makes a whole pair fit 1.1x to 1.3x faster; at ``n = 20000`` a
+      wide tree level fits slower with it.
 
-      Off by default because the first call compiles for about 5 seconds and
-      a second lane count costs another 8, which only a caller fitting many
-      pairs in one process earns back -- around 500 pair fits at
-      ``n = 2000``, so roughly 60 vines at ``d = 9``. Fitting one vine, it is
-      a large loss. The same trade as
+      Off by default because compiling takes over ten seconds in every
+      process, which only thousands of fits earn back. The same trade as
       ``FitControlsTorchVinecop.compile``, which fuses the evaluation
       cascades.
 
       Fusion reorders the arithmetic, so the fitted grid moves by about
-      1e-15 and a lane's iteration count can change -- the outer criterion
-      sits at the float64 noise floor. The ``Bicop`` parity check is
-      unaffected.
+      1e-15, and the search can take a round more or less. The ``Bicop``
+      parity check is unaffected.
   """
 
   # TLL-only

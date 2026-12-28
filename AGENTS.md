@@ -542,10 +542,11 @@ For any behavior change:
   pyvinecopulib.sklearn import VineDensity`), not deep internals.
   Underscore-prefixed modules are off limits to tests, with two
   carve-outs. The innermost numeric kernels in `torch/_bicop_fit_tll.py`
-  (`_win_smoother`, `_ace`) are reached directly, because what they guarantee
-  is not observable through the public surface at the precision that matters —
-  a leaking per-lane freeze moves a vine's pdf by less than the arithmetic
-  noise a batched fit has to tolerate, and is unmistakable one call in. Import
+  (`_kernel_sum`, `_pairwise_mcor`) are reached directly, because what they
+  guarantee is not observable through the public surface at the precision that
+  matters — a lane that settles at another's round moves a vine's pdf by less
+  than the arithmetic noise a batched fit has to tolerate, and is unmistakable
+  one call in. Import
   inside the test function, as those do, so the module stays out of collection
   for a torch-free run. And the three plot modules
   (`core/_bicop_plot.py`, `core/_vinecop_plot.py`, `core/_margin_plot.py`)
@@ -1750,13 +1751,11 @@ Key surface:
   resolves the same way it does for a continuous vine.
 - `FitControlsTorchBicop` / `FitControlsTorchVinecop` — fit-time
   dataclasses. Notable knobs:
-  - `compile_fit` — off by default; fuses the bandwidth search's per-pass
-    body with `torch.compile`. The pass is 39 launches over tensors whose
-    arithmetic stays invisible even at `n = 30000`, so fusing it is worth
-    2.0x end to end at `n = 500`, tapering to 1.04x at 30000 and never
-    below 1. Off because the first call compiles for ~5 s and a second lane
-    count for ~8 more — about 500 pair fits to break even, so a loss for one
-    vine and a win for a few dozen. Compiled with `dynamic=True`
+  - `compile_fit` — off by default; fuses each round of the bandwidth search
+    with `torch.compile`. That halves the search up to `n = 5000`, worth 1.1x
+    to 1.3x on a whole pair fit, and is slower than the eager round for a wide
+    level at `n = 20000`. Off because compiling takes ~14 s, which only
+    thousands of calls earn back. Compiled with `dynamic=True`
     on purpose: a `d = 20` vine presents 19 lane counts, static shapes
     would exceed `cache_size_limit` (8) and drop the widest levels back to
     eager in silence, and raising that limit from a library would reach

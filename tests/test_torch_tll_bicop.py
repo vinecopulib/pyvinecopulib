@@ -156,8 +156,8 @@ def _with_ties(u: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize("ties", [False, True])
-@pytest.mark.parametrize("n", [500, 2000])
-@pytest.mark.parametrize("rho", [0.3, 0.6, 0.9])
+@pytest.mark.parametrize("n", [30, 500, 2000, 10000])
+@pytest.mark.parametrize("rho", [0.0, 0.3, 0.6, 0.9])
 def test_from_data_matches_cpp(n: int, rho: float, ties: bool) -> None:
   """The pure-torch TLL constant fit produces the same density grid as
   ``pv.Bicop.from_data`` to machine precision after the standard
@@ -165,7 +165,9 @@ def test_from_data_matches_cpp(n: int, rho: float, ties: bool) -> None:
 
   With ties too: ``TllBicop::fit`` breaks them at random from a fixed seed, and
   breaking them by row order instead lines up the tied blocks of the two
-  columns, which moves the grid far beyond any tolerance.
+  columns, which moves the grid far beyond any tolerance. And without
+  dependence, where the bandwidth search has no signal to settle on and runs
+  to its last round.
   """
   cop = pv.Bicop(family=pv.families.gaussian, parameters=np.array([[rho]]))
   u_np = cop.sample(n, seeds=[1, 2, 3])
@@ -182,6 +184,23 @@ def test_from_data_matches_cpp(n: int, rho: float, ties: bool) -> None:
     atol=1e-11,
     rtol=1e-11,
   )
+
+
+@pytest.mark.parametrize("n", range(1, 21))
+def test_from_data_is_finite_on_any_sample_size(n: int) -> None:
+  """A handful of observations still fits a proper density.
+
+  Few observations leave no room for a smoothing window, or smooth a score to
+  a constant, and either way there is no maximal correlation to divide by.
+  """
+  rng = np.random.default_rng(n)
+  first = np.tile(np.arange(n), (20, 1))
+  second = rng.permuted(first, axis=1)
+  u = (np.stack([first, second], axis=-1) + 1.0) / (n + 1)
+  for pair in TorchTllBicop.from_data_batched(u):
+    values, weights = pair.interp_grid.values, pair.interp_grid.trap_weights
+    assert torch.isfinite(values).all()
+    torch.testing.assert_close(weights @ values @ weights, values.new_ones(()))
 
 
 def test_from_data_evaluates_consistently() -> None:
@@ -859,65 +878,6 @@ def test_values_must_be_nonnegative() -> None:
     InterpolationGrid2D(gp, vals, norm_maxiter=0, is_linear=True)
 
 
-def _win_reference(x: torch.Tensor, wl: int) -> torch.Tensor:
-  """``tools_stats::win`` spelled out: zero-pad, convolve, clamp the edges.
-
-  The slow O(n * wl) form, which is the definition the fast
-  implementation has to reproduce, so it is written here from the C++ rather
-  than shared with it.
-  """
-  import torch.nn.functional as F
-
-  n = x.shape[-1]
-  weight = torch.full(
-    (1, 1, 2 * wl + 1), 1.0 / (2 * wl + 1), dtype=x.dtype, device=x.device
-  )
-  out = F.conv1d(F.pad(x.reshape(-1, 1, n), (wl, wl)), weight)
-  out = out.reshape(x.shape).clone()
-  if wl > 0:
-    out[..., :wl] = out[..., wl : wl + 1]
-    out[..., -wl:] = out[..., n - wl - 1 : n - wl]
-  return out
-
-
-@pytest.mark.parametrize("n", [2, 3, 7, 64, 601, 2000])
-def test_win_smoother_is_a_box_mean(n: int) -> None:
-  """The prefix-sum smoother computes the convolution it replaced.
-
-  `_win_smoother` moved from an O(n * wl) convolution to an O(n) difference
-  of prefix sums. Both are box means, so this pins the contract -- window
-  width, zero-padding outside the data, and the two flat edges -- against a
-  transcription of the C++ rather than against the end-to-end fit, which
-  would not say which of the three went wrong.
-  """
-  from pyvinecopulib.torch._bicop_fit_tll import _win_smoother
-
-  wl = int(np.ceil(n / 5.0))
-  x = torch.from_numpy(np.random.default_rng(n).standard_normal(n))
-  got, want = _win_smoother(x, wl), _win_reference(x, wl)
-  # Prefix sums and a convolution round differently; the gap is bounded by
-  # the partial sums' magnitude, which is O(sqrt(n)) for standardized input.
-  torch.testing.assert_close(got, want, rtol=1e-13, atol=1e-14)
-
-
-def test_win_smoother_batches_over_leading_dims() -> None:
-  """One call over a stack equals a loop over its rows.
-
-  The smoother is the innermost thing the batched fit stacks on, so pinning
-  it here says whether a divergence upstack came from the smoother or from
-  what surrounds it.
-  """
-  from pyvinecopulib.torch._bicop_fit_tll import _win_smoother
-
-  n, wl = 501, 101
-  x = torch.from_numpy(np.random.default_rng(7).standard_normal((4, n)))
-  stacked = _win_smoother(x, wl)
-  for i in range(x.shape[0]):
-    torch.testing.assert_close(
-      stacked[i], _win_smoother(x[i], wl), rtol=0.0, atol=0.0
-    )
-
-
 def _direct_kernel_sum(
   nodes: torch.Tensor, z: torch.Tensor, h2: torch.Tensor, rho: torch.Tensor
 ) -> torch.Tensor:
@@ -1004,56 +964,22 @@ def test_kernel_sum_never_overflows(h2: float, dtype: torch.dtype) -> None:
   torch.testing.assert_close(got, want.to(dtype), rtol=tol, atol=tol)
 
 
-def test_ace_freezes_each_lane_independently() -> None:
-  """A lane's ACE answer does not depend on which lanes it travelled with.
-
-  The batched bandwidth search advances every lane together and freezes
-  each as it converges. Were a freeze to leak -- a converged lane's state
-  still moving while its neighbors iterate -- a pair's answer would depend
-  on its companions, which is the one thing a scheduling choice must never
-  do.
-
-  Pinned at zero, and legitimately: both calls pass the same shape, dtype
-  and strides, so torch dispatches the same kernels and the batch-extent
-  effect that forces a tolerance elsewhere cannot arise. Only the
-  companions differ.
-
-  This assertion carries what the vine-level pdf comparisons no longer can.
-  Removing the freeze moves this comparison off zero by 5.6e-16 -- far under
-  the arithmetic noise the vine-level tolerances have to admit, so it is
-  undetectable there and unmistakable here.
-
-  The companions have to converge later than the probe or nothing is
-  frozen and the test is vacuous. Independent uniforms give ACE no signal,
-  so it grinds against its own rounding noise: 63 and 147 smoothing passes
-  against the probe's 30.
-  """
-  from pyvinecopulib.torch._bicop_fit_tll import _ace
-
-  rng = np.random.default_rng(4)
-  probe = pv.Bicop(
-    family=pv.families.gaussian, parameters=np.array([[0.3]])
-  ).sample(600, seeds=[7, 8, 9])
-  slow = [rng.uniform(size=(600, 2)) for _ in range(2)]
-  alone = torch.special.ndtri(torch.from_numpy(np.stack([probe, probe, probe])))
-  mixed = torch.special.ndtri(torch.from_numpy(np.stack([probe, *slow])))
-  torch.testing.assert_close(_ace(mixed)[0], _ace(alone)[0], atol=0.0, rtol=0.0)
-
-
 @pytest.mark.parametrize("n", [600, 601])
-def test_ace_drops_converged_lanes_exactly(
-  n: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """Dropping a batch's converged lanes on cpu moves no lane at all.
+def test_a_pairs_bandwidth_ignores_its_batch(n: int) -> None:
+  """A pair's maximal correlation does not depend on the pairs beside it.
 
-  Near-independent lanes grind on long after dependent ones converge, so the
-  batched search drops the frozen lanes from its working set. That is exact
-  only because the cpu kernels treat each row alike however many rows they
-  run over, which is what this pins, at an aligned and an unaligned row
-  length.
+  The batched search advances every pair together, and each one's answer is
+  the correlation at the round where its own search settles. Pairs near
+  independence go on long after dependent ones settle, so a leak -- a settled
+  pair still moving, or picking up another's state as the settled ones leave
+  the batch -- would make an answer depend on its companions, which is the one
+  thing a scheduling choice must never do.
+
+  Pinned at zero, on cpu, where a kernel treats each row alike however many
+  rows it runs over. The end-to-end comparisons cannot be: such a leak moves a
+  fitted grid by less than the arithmetic noise they have to admit.
   """
-  from pyvinecopulib.torch import _bicop_fit_tll
-  from pyvinecopulib.torch._bicop_fit_tll import _ace
+  from pyvinecopulib.torch._bicop_fit_tll import _pairwise_mcor
 
   rng = np.random.default_rng(0)
   slow = [rng.uniform(size=(n, 2)) for _ in range(2)]
@@ -1064,27 +990,27 @@ def test_ace_drops_converged_lanes_exactly(
     for k, r in enumerate([0.8, 0.7, 0.9, 0.85, 0.75, 0.6])
   ]
   x = torch.special.ndtri(torch.from_numpy(np.stack([slow[0], *fast, slow[1]])))
-  dropped = _ace(x)
-  monkeypatch.setattr(_bicop_fit_tll, "_ACE_SHRINK", 0.0)
-  torch.testing.assert_close(dropped, _ace(x), atol=0.0, rtol=0.0)
+  together = _pairwise_mcor(x)
+  for i in range(len(x)):
+    alone = _pairwise_mcor(x[i : i + 1])
+    torch.testing.assert_close(together[i], alone[0], atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize("n", [500, 2000])
 def test_from_data_batched_matches_the_per_pair_loop(n: int) -> None:
   """Stacking pairs into one fit does not change what any of them gets.
 
-  The batched fitter advances every lane's bandwidth search together and
-  freezes each as it converges, so on cpu *which* lanes a pair travelled with
-  does not change its answer at all -- pinned exactly, on a fixed shape, by
-  `test_ace_freezes_each_lane_independently`. *How many* it travelled with
+  The batched fitter advances every lane's bandwidth search together, and each
+  settles at its own round, so on cpu *which* lanes a pair travelled with does
+  not change its answer at all -- pinned exactly by
+  `test_a_pairs_bandwidth_ignores_its_batch`. *How many* it travelled with
   moves the last bits on every device: torch selects an elementwise kernel
-  by element count, and the bandwidth search's `pow` takes a vectorized
-  path past `2 * Vectorized<double>::size()` lanes -- 8 on AVX2, 4 on NEON.
+  by element count, and the bandwidth's `pow` takes a vectorized path past
+  `2 * Vectorized<double>::size()` lanes -- 8 on AVX2, 4 on NEON.
 
   The tolerance is far tighter than the vine-level ones because these are
   raw grid values rather than a product over trees, and it has to stay
-  tight: a batched fit with no per-lane freeze at all shows up here at
-  ~1e-12.
+  tight to notice a lane that stopped at another's round.
   """
   # Ten lanes, so the stack crosses the 8-element boundary named above
   # rather than sitting under it and agreeing by construction.
@@ -1107,54 +1033,13 @@ def test_from_data_batched_matches_the_per_pair_loop(n: int) -> None:
     )
 
 
-def test_ace_step_carries_its_own_state() -> None:
-  """A dead lane is left exactly where it was, state included.
-
-  The step advances the score *and* the three loop variables that decide
-  liveness, so that the whole pass is one region for the compiler to fuse.
-  That only reproduces the sequential answer if every one of them is masked
-  -- an unmasked trip counter would retire a frozen lane's neighbors early.
-  """
-  from pyvinecopulib.torch._bicop_fit_tll import _ace_step
-
-  torch.manual_seed(0)
-  n, p = 200, 3
-  z = torch.randn(p, n, dtype=torch.float64)
-  ind = z.argsort(dim=-1, stable=True)
-  ranks = torch.empty_like(ind).scatter_(-1, ind, torch.arange(n).expand(p, n))
-  state = [
-    z.clone(),
-    torch.ones(p, dtype=torch.float64),
-    torch.ones(p, dtype=torch.float64),
-    torch.ones(p, dtype=torch.long),
-  ]
-  dead = torch.tensor([True, False, True])
-  out = _ace_step(
-    z,
-    state[0],
-    dead,
-    state[1],
-    state[2],
-    state[3],
-    torch.ones(p, dtype=torch.bool),
-    n,
-    ind,
-    ranks,
-    40,
-    10,
-    1e-4,
-  )
-  for got, before in zip(out[:4], state, strict=False):
-    torch.testing.assert_close(got[1], before[1], atol=0.0, rtol=0.0)
-
-
 @pytest.mark.compile
 def test_compile_fit_matches_the_eager_fit() -> None:
   """Fusing the bandwidth search does not move the fit off the C++ check.
 
   Fusion reorders the arithmetic, so this is not bit-identical and cannot
-  be: the grid moves by ~1e-15 and, since the outer criterion sits at the
-  float64 noise floor, a lane's iteration count can change with it. What has
+  be: the grid moves by ~1e-15 and, since the search settles at the float64
+  noise floor, a lane's number of rounds can change with it. What has
   to hold is the check that binds every other fit -- the compiled grid
   against ``pv.Bicop.from_data`` at 1e-11 -- and agreement with the eager
   torch fit well inside it.
@@ -1178,11 +1063,11 @@ def test_compile_fit_matches_the_eager_fit() -> None:
 
 @pytest.mark.compile
 def test_compile_fit_batches_over_a_pair_axis() -> None:
-  """The fused step takes a lane count it was not compiled for.
+  """The fused round takes a lane count it was not compiled for.
 
-  A vine hands the step one width per tree level, so specializing on each
+  A vine hands the round one width per tree level, so specializing on each
   would exceed the compiler's variant cache and drop the widest levels back
-  to eager without saying so. The step is compiled with dynamic shapes for
+  to eager without saying so. The round is compiled with dynamic shapes for
   that reason, and this is what would notice if it stopped being.
   """
   rhos = [-0.5, 0.2, 0.8]
@@ -1193,7 +1078,7 @@ def test_compile_fit_batches_over_a_pair_axis() -> None:
     for r in rhos
   ]
   controls = FitControlsTorchBicop(compile_fit=True)
-  # Two different widths through one compiled step, then a single pair.
+  # Two different widths through one compiled round, then a single pair.
   wide = TorchTllBicop.from_data_batched(
     torch.from_numpy(np.stack(us)), controls
   )
@@ -1311,7 +1196,7 @@ def test_from_data_batched_at_one_pair() -> None:
   """A batch of one is the single-pair fit, exactly.
 
   The degenerate end of the pair axis: every reduction runs over a leading
-  extent of one, and the masked freeze has a single lane to freeze. Worth
+  extent of one, and the bandwidth search has a single lane to settle. Worth
   pinning because a vine's last tree level always has exactly one edge.
 
   This one is exact rather than toleranced, and only because P is 1: the

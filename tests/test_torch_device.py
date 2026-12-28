@@ -232,11 +232,10 @@ def test_evaluation_does_not_round_trip_through_the_host(
 def test_batched_fit_peak_memory_stays_bounded(device: str) -> None:
   """A wide level on a long sample does not scale the footprint with either.
 
-  The batched fit's peak lives in the kernel evaluation's temporaries, which
-  a fixed grid block grows with both `n` and the level width: this vine held
-  about 1.8 GiB that way, on a card most users have 8 of. Sizing the block
-  from the two instead holds the peak near the budget, which is what makes a
-  `d = 20` fit on real-sized data something a laptop can run at all.
+  The batched fit's peak lives in the kernel sum's factors, which grow with
+  both `n` and the level width. Splitting the sample to a budget holds the peak
+  near it, which is what makes a `d = 20` fit on real-sized data something a
+  laptop can run at all.
   """
   if torch.device(device).type != "cuda":
     pytest.skip("peak allocation is only observable on cuda")
@@ -258,7 +257,7 @@ def test_batched_fit_peak_memory_stays_bounded(device: str) -> None:
   TorchVinecop.from_data(u, structure=structure, controls=controls)
   peak = torch.cuda.max_memory_allocated()
   # Generous against the budget, the data and the fitted pairs sitting
-  # outside it, and far under the ~1.8 GiB a fixed block took.
+  # outside it.
   assert peak < 3 * _KDE_MEM_BUDGET_BYTES, f"peak {peak / 2**20:.0f} MiB"
 
 
