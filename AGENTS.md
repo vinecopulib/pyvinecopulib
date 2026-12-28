@@ -1775,10 +1775,10 @@ Key surface:
     blending two of its lines is the same quantity as integrating the blended
     knots, agreeing to 2e-16. So the two cache modes run the same closed-form
     inversion on a cumulative they reach differently, and agree to rounding
-    rather than exactly. With a table the search reads `O(sqrt(m))` entries per
-    query in two stages, instead of building the `(N, n, m)` strip the uncached
-    mode integrates: on a GPU that is worth 10x at `n = 200000`, and costs a
-    single pair 0.3 ms at `n = 1000`, where launches are all there is.
+    rather than exactly. From `2**16` queries on, the search reads `O(sqrt(m))`
+    entries of the table per query in two stages, instead of blending whole
+    lines of it into an `(N, n, m)` strip, which takes fewer launches: on a GPU
+    that is worth 3x and half the memory at `n = 100000`.
     The tables are buffers, so `_tables` rebuilds them in-graph when `values`
     starts tracking grad after construction.
   - `rect_prob` / `cond_interval_prob` — the two `BicopBase` hooks, overridden

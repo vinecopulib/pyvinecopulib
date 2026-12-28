@@ -330,6 +330,11 @@ def _cond_strip(
   return torch.lerp(v_lo, v_hi, t).clamp_min(0.0)
 
 
+#: Queries from which :func:`inverse_integrate_1d_batched` searches the prefix
+#: table. On a GPU, fewer are bound by the number of launches.
+_SEARCH_MIN_QUERIES: int = 2**16
+
+
 def inverse_integrate_1d_batched(
   grid_points: Tensor,
   values: Tensor,
@@ -347,9 +352,10 @@ def inverse_integrate_1d_batched(
   stable quadratic root clamped to it.
 
   Integration is linear, so the conditional cumulative at a knot is the blend
-  of two entries of the prefix table. Given the table, the search reads
-  ``O(sqrt(m))`` of them per query; without it, the cumulative is quadratured
-  along the whole free axis, as an ``(N, n, m)`` strip.
+  of two entries of the prefix table. Without the table, the cumulative is
+  quadratured along the whole free axis, as an ``(N, n, m)`` strip. With it,
+  many queries search it for ``O(sqrt(m))`` entries each, and few blend whole
+  lines of it, which takes fewer launches.
 
   Parameters
   ----------
@@ -391,11 +397,14 @@ def inverse_integrate_1d_batched(
   # The cell is the number of knots, past the first, whose cumulative is below
   # the target; the last knot's is the total, which no target exceeds but by
   # rounding.
-  if cum is None:
+  if cum is None or cell.numel() < _SEARCH_MIN_QUERIES:
     knots = _cond_strip(values, cell, t, cond_var, m)
-    dg = grid_points[1:] - grid_points[:-1]
-    mass = 0.5 * (knots[..., :-1] + knots[..., 1:]) * dg
-    incl = torch.nn.functional.pad(mass.cumsum(dim=-1), (1, 0))
+    if cum is None:
+      dg = grid_points[1:] - grid_points[:-1]
+      mass = 0.5 * (knots[..., :-1] + knots[..., 1:]) * dg
+      incl = torch.nn.functional.pad(mass.cumsum(dim=-1), (1, 0))
+    else:
+      incl = _cond_strip(cum, cell, t, cond_var, m).contiguous()
     target = p * incl[..., -1:]
     k = (torch.searchsorted(incl, target) - 1).clamp(0, m - 2)
     below = incl.gather(-1, k)
@@ -406,20 +415,23 @@ def inverse_integrate_1d_batched(
     pair = torch.arange(values.shape[0], device=values.device)
     start = (pair[:, None] * m**2 + cell * line).unsqueeze(-1)
 
-    def at(table: Tensor, knot: Tensor | int) -> Tensor:
+    def at(table: Tensor, knot: Tensor) -> Tensor:
       flat, lo = table.reshape(-1), start + knot * step
       return torch.lerp(flat[lo], flat[lo + line], t)
 
-    target = p * at(cum, m - 1)
-    # every `width`-th knot first, then the ones between two of those
+    # every `width`-th knot and the last, then the ones between two of those
     width = math.isqrt(m)
-    ahead = torch.arange(width, m - 1, width, device=values.device)
-    k = width * (at(cum, ahead) < target).sum(-1, keepdim=True)
-    ahead = (k + torch.arange(1, width, device=values.device)).clamp(max=m - 1)
-    k = (k + (at(cum, ahead) < target).sum(-1, keepdim=True)).clamp(max=m - 2)
-    below = at(cum, k)
-    v_k = at(values, k).clamp_min(0.0)
-    v_k1 = at(values, k + 1).clamp_min(0.0)
+    ahead = torch.arange(width, m - 1 + width, width, device=values.device)
+    coarse = at(cum, ahead.clamp(max=m - 1))
+    target = p * coarse[..., -1:]
+    base = width * (coarse[..., :-1] < target).sum(-1, keepdim=True)
+    ahead = base + torch.arange(width, device=values.device)
+    fine = at(cum, ahead.clamp(max=m - 1))
+    k = base + (fine[..., 1:] < target).sum(-1, keepdim=True)
+    k = k.clamp(max=m - 2)
+    below = fine.gather(-1, k - base)
+    ends = at(values, k + torch.arange(2, device=values.device))
+    v_k, v_k1 = ends.clamp_min(0.0).split(1, dim=-1)
   k, target, below, v_k, v_k1 = (
     a.squeeze(-1) for a in (k, target, below, v_k, v_k1)
   )

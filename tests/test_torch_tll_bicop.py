@@ -262,15 +262,22 @@ def test_cached_integrals_smoke() -> None:
 
 @pytest.mark.parametrize("m", [2, 3, 5, 16, 30, 31])
 @pytest.mark.parametrize("massless", [False, True])
-def test_cached_and_uncached_hinv_agree(m: int, massless: bool) -> None:
+@pytest.mark.parametrize("search", [False, True])
+def test_cached_and_uncached_hinv_agree(
+  m: int, massless: bool, search: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
   """``hinv1`` / ``hinv2`` invert the same quadratic in either mode.
 
   Integration is linear, so blending two lines of a prefix table is the same
   quantity as quadraturing the blended knots, and the two modes differ only in
-  rounding. The cached one searches the table instead of the whole line, which
-  has to find the same cell for any number of knots, across lines and cells
-  that carry no mass, and for a missing value.
+  rounding. Many queries search the table instead of blending whole lines of
+  it, which has to find the same cell for any number of knots, across lines and
+  cells that carry no mass, and for a missing value.
   """
+  from pyvinecopulib.torch import _vinecop_batched
+
+  if search:
+    monkeypatch.setattr(_vinecop_batched, "_SEARCH_MIN_QUERIES", 0)
   rng = np.random.default_rng(m)
   values = torch.from_numpy(rng.uniform(size=(m, m)) ** 4)
   if massless:
