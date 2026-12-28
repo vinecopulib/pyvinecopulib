@@ -294,7 +294,8 @@ def _pairwise_mcor(x: Tensor) -> Tensor:
     return out.to(x.device)
   # ACE starts from one variable, so the pair's own order decides which
   x = torch.where(_swaps_pair(x)[:, None, None], x.flip(-1), x)
-  order = x.mT.argsort(dim=-1, stable=True)
+  # one variable per sort, whose workspace is what the search peaks on
+  order = torch.stack([v.argsort(dim=-1, stable=True) for v in x.unbind(-1)], 1)
   at = torch.arange(n, device=x.device)
   rank = torch.empty_like(order).scatter_(-1, order, at.expand_as(order))
   first, second = rank.flip(1).gather(-1, order).unbind(1)
