@@ -5,7 +5,7 @@ end-to-end so :meth:`TorchTllBicop.from_data` produces an ``(m, m)`` density
 grid that matches the C++ ``pv.Bicop.from_data`` output to machine
 precision after :meth:`InterpolationGrid2D.normalize_margins`.
 
-Three pieces:
+Four pieces:
 
 * :func:`_to_pseudo_obs` — empirical CDF ``rank/(n+1)``, ranked the way
   ``TllBicop::fit`` ranks, through the compiled function where ties or
@@ -15,10 +15,11 @@ Three pieces:
   tolerances (``2e-15`` / ``1e-4``); the moving-average window smoother is
   a prefix-sum box mean rather than the C++ FFT, which is the same quantity
   in ``O(n)`` instead of ``O(n log n)``.
-* :func:`fit_tll_constant` — the user-facing entry point. Wraps the
-  bandwidth selection (``select_bandwidth_constant``) and the local-
-  constant kernel density evaluation (``fit_local_likelihood_constant``)
-  into a single call returning the unnormalized ``(m, m)`` values grid.
+* :func:`_kernel_sum` — the local-constant density estimate. The Gaussian
+  kernel factorizes over the two axes of the grid, so the ``m * m`` sums over
+  the sample are one matrix product instead of ``m * m * n`` kernels.
+* :func:`fit_tll_constant` — the entry point, returning the unnormalized
+  ``(m, m)`` values grid.
 
 Only the ``constant`` method is supported here; the ``linear`` and
 ``quadratic`` variants need more elaborate per-grid-point bookkeeping
@@ -39,9 +40,6 @@ import torch
 from torch import Tensor
 
 from ._bicop_interp import InterpolationGrid2D
-
-_SQRT_2PI_INV = 1.0 / math.sqrt(2.0 * math.pi)
-
 
 # --------------------------------------------------------------------------- #
 # Helpers                                                                      #
@@ -530,178 +528,169 @@ def _pairwise_mcor(x: Tensor, *, compile_step: bool = False) -> Tensor:
   return _pearson_cor(_ace(_canonical_pair(x), compile_step=compile_step))
 
 
-def _chol22(B: Tensor) -> Tensor:
-  """Cholesky factor of a 2x2 SPD matrix; lower-triangular.
-
-  Assembled with one ``stack`` rather than four writes into a zero matrix:
-  each of those was a kernel launch for a single element, and on a device
-  the launches cost more than the arithmetic.
-  """
-  a = B[..., 0, 0].sqrt()
-  b = B[..., 1, 0] / a
-  c = (B[..., 1, 1] - b**2).sqrt()
-  zero = torch.zeros_like(a)
-  return torch.stack(
-    [torch.stack([a, zero], dim=-1), torch.stack([b, c], dim=-1)], dim=-2
-  )
-
-
 def _select_bandwidth_constant(
   z: Tensor, *, compile_step: bool = False
-) -> Tensor:
-  """Bandwidth matrix for the constant-method local-likelihood KDE.
+) -> tuple[Tensor, Tensor]:
+  """Bandwidth of the constant-method local-likelihood KDE.
 
-  Mirrors ``TllBicop::select_bandwidth`` for ``method == "constant"``.
-  Batched over any leading dimensions of ``z``, and entirely on device.
+  Mirrors ``TllBicop::select_bandwidth`` for ``method == "constant"``, whose
+  matrix is ``h2 * [[1, rho], [rho, 1]]``.
 
   Staying on device is what matches C++ at ``mcor == 0``, where
   ``std::pow(std::fabs(cor / mcor), 0.5 * mcor)`` is ``pow(inf, 0.0)`` --
   ``1.0`` by IEEE, where a host-float division raises instead. The division
   must stay unguarded: a ``clamp_min`` would diverge from upstream rather
   than agree with it.
-  """
-  n = z.shape[-2]
-  cor = _pearson_cor(z).clamp(-0.95, 0.95)
-  eye = torch.eye(2, dtype=z.dtype, device=z.device)
-  cov = eye + cor[..., None, None] * (1.0 - eye)
-  mult = cast("float", n ** (-1.0 / 3.0))
-  mcor = _pairwise_mcor(z, compile_step=compile_step)
-  scale = (cor / mcor).abs() ** (0.5 * mcor)
-  return mult * cov * scale[..., None, None]
-
-
-#: Peak the grid blocking in :func:`_fit_local_likelihood_constant` aims to
-#: stay under. The block's live ``(P, block, n)`` temporaries dominate the
-#: fit's footprint, and six of them are live at once, so the peak is
-#: ``6 * itemsize * block * n * P`` -- measured 48.5 bytes per element at
-#: float64, against 48 predicted. Blocking is exact, grid points not
-#: interacting, so trading block size for memory changes only the launch
-#: count: a level 38 blocks deep instead of 4 costs launches that the
-#: arithmetic hides, where a fixed block costs gigabytes that it does not.
-_KDE_MEM_BUDGET_BYTES: int = 256 * 1024 * 1024
-
-
-def _kde_grid_block(n: int, lanes: int, itemsize: int, grid: int) -> int:
-  """Grid points per block that keep the live temporaries inside the budget.
 
   Parameters
   ----------
-  n : int
-      Observations per lane.
-  lanes : int
-      Pairs fitted together.
-  itemsize : int
-      Bytes per element of the working dtype.
-  grid : int
-      Total grid points; the block never exceeds it.
+  z : Tensor, shape (P, n, 2), dtype float
+      The pairs' ranks on the normal scale.
+  compile_step : bool, default=False
+      As ``fit_tll_constant``'s ``compile_fit``.
+
+  Returns
+  -------
+  tuple of Tensor, each of shape (P,)
+      ``h2`` and ``rho``.
+  """
+  rho = _pearson_cor(z).clamp(-0.95, 0.95)
+  mcor = _pairwise_mcor(z, compile_step=compile_step)
+  scale = (rho / mcor).abs() ** (0.5 * mcor)
+  return scale * math.pow(z.shape[-2], -1.0 / 3.0), rho
+
+
+#: Peak the kernel factors in :func:`_kernel_sum` aim to stay under; the
+#: sample is split to hold it, which changes only the order of a sum.
+_KDE_MEM_BUDGET_BYTES: int = 64 * 1024 * 1024
+
+#: Observations per matrix product in :func:`_kernel_sum`. A GPU multiplies a
+#: batch of short factors several times faster than one tall pair of them.
+_KDE_SEGMENT: int = 1024
+
+
+def _node_blocks(nodes: Sequence[float], curvature: float, limit: float) -> int:
+  """The fewest equal blocks of nodes whose kernel factors stay finite.
+
+  Parameters
+  ----------
+  nodes : sequence of float
+      The grid nodes along one axis, increasing.
+  curvature : float
+      ``(1 + |rho|) / (h2 * (1 - rho**2))``.
+  limit : float
+      Largest exponent allowed: over a block of half-width ``w``, the factors
+      and their product reach ``exp(curvature * w**2)``.
 
   Returns
   -------
   int
-      Block size, at least one.
+      Between 1 and ``len(nodes)``. The latter puts a node at every center,
+      where the factors cannot exceed one.
   """
-  per_point = 6 * itemsize * n * max(lanes, 1)
-  return max(1, min(grid, _KDE_MEM_BUDGET_BYTES // max(per_point, 1)))
+  m = len(nodes)
+  for k in range(1, m):
+    q = -(-m // k)
+    w = max(nodes[min(i + q, m) - 1] - nodes[i] for i in range(0, m, q)) / 2
+    if curvature * w**2 <= limit:
+      return k
+  return m
 
 
-def _kde_sum(
-  zd0: Tensor, zd1: Tensor, zg0: Tensor, zg1: Tensor, const: Tensor
-) -> Tensor:
-  """The Gaussian kernel mean at each of a block of whitened grid points.
+def _kernel_sum(nodes: Tensor, z: Tensor, h2: Tensor, rho: Tensor) -> Tensor:
+  """The local-constant density estimate over the standard normal one.
+
+  Mirrors ``TllBicop::fit_local_likelihood`` for ``method == "constant"``, at
+  every pair of ``nodes``. For an observation ``v`` and nodes ``e`` and ``f``
+  along the two axes, all whitened and relative to a center, the kernel is::
+
+      exp(-|v - e - f|^2 / 2) = exp(-|v|^2 / 4 + v.e)
+                                * exp(-|v|^2 / 4 + v.f) * exp(-|e + f|^2 / 2)
+
+  so its sum over the observations is a product of two matrices with one row
+  per observation and one column per node of an axis. The first two factors
+  grow with the distance to the center, so each axis is split into as few
+  blocks of nodes, each with its own center, as keep them finite. Pairs that
+  need the same number of blocks are evaluated together.
 
   Parameters
   ----------
-  zd0, zd1 : Tensor, shape (..., n), dtype float
-      Whitened data.
-  zg0, zg1 : Tensor, shape (..., G), dtype float
-      Whitened grid points.
-  const : Tensor, shape (...,), dtype float
-      Normalizing constants.
+  nodes : Tensor, shape (m,), dtype float
+      The grid on the normal scale, shared by both axes.
+  z : Tensor, shape (P, n, 2), dtype float
+      The samples on the normal scale.
+  h2, rho : Tensor, shape (P,), dtype float
+      The bandwidths, as ``_select_bandwidth_constant`` returns them.
 
   Returns
   -------
-  Tensor, shape (..., G), dtype float
-      Density estimates at the grid points.
+  Tensor, shape (P, m, m), dtype float
+      The estimates, the first argument along the rows.
   """
-  d0 = zd0[..., None, :] - zg0[..., :, None]
-  d1 = zd1[..., None, :] - zg1[..., :, None]
-  return (torch.exp(-0.5 * (d0**2 + d1**2)) * const[..., None, None]).mean(-1)
+  m = nodes.shape[0]
+  curvature = (1.0 + rho.abs()) / (h2 * (1.0 - rho**2))
+  host = torch.cat([nodes, curvature]).tolist()
+  # the slack below the overflow threshold is for the sum over the sample
+  limit = 0.85 * math.log(torch.finfo(z.dtype).max)
+  groups: dict[int, list[int]] = {}
+  for lane, c in enumerate(host[m:]):
+    groups.setdefault(_node_blocks(host[:m], c, limit), []).append(lane)
+  out = z.new_empty((z.shape[0], m, m))
+  for k, lanes in groups.items():
+    at = torch.tensor(lanes, device=z.device)
+    out[at] = _block_kernel_sum(nodes, z[at], h2[at], rho[at], k)
+  return out
 
 
-_COMPILED_KDE_SUM: Callable[..., Tensor] | None = None
-
-
-def _compiled_kde_sum() -> Callable[..., Tensor]:
-  """:func:`_kde_sum` fused into one reduction, compiled once per process.
-
-  Fused, the sum never materializes the ``(..., G, n)`` differences, which
-  is what bounds the eager version by memory traffic, so the whole grid goes
-  in one call. ``dynamic=True`` for the reason :func:`_compiled_ace_step`
-  gives.
-
-  Returns
-  -------
-  callable
-      The compiled sum, with :func:`_kde_sum`'s signature.
-  """
-  global _COMPILED_KDE_SUM  # noqa: PLW0603
-  if _COMPILED_KDE_SUM is None:
-    _COMPILED_KDE_SUM = torch.compile(_kde_sum, dynamic=True)
-  return _COMPILED_KDE_SUM
-
-
-def _fit_local_likelihood_constant(
-  z: Tensor, z_data: Tensor, B: Tensor, *, compile_step: bool = False
+def _block_kernel_sum(
+  nodes: Tensor, z: Tensor, h2: Tensor, rho: Tensor, k: int
 ) -> Tensor:
-  """Local-constant kernel density estimate at ``z`` from ``z_data``.
+  """:func:`_kernel_sum` with each axis in ``k`` blocks of nodes."""
+  p, n = z.shape[:2]
+  m = nodes.shape[0]
+  q = -(-m // k)
+  # the last block repeats the last node where `k` does not divide `m`
+  tiles = nodes[torch.arange(k * q, device=z.device).clamp(max=m - 1)]
+  tiles = tiles.view(k, q)
+  center = 0.5 * (tiles[:, 0] + tiles[:, -1])
+  offset = tiles - center[:, None]
+  # the inverse Cholesky factor [[ia, 0], [ib, ic]] of the bandwidth matrix
+  ia = h2.rsqrt().view(p, 1, 1, 1)
+  ic = ia * (1.0 - rho**2).rsqrt().view(p, 1, 1, 1)
+  ib = -rho.view(p, 1, 1, 1) * ic
 
-  Mirrors ``TllBicop::fit_local_likelihood`` for ``method == "constant"``.
-  ``z`` is ``(G, 2)`` grid points shared by every lane; ``z_data`` is
-  ``(..., n, 2)`` and ``B`` is ``(..., 2, 2)``, so the result is
-  ``(..., G)``.
+  # axes: pair, block of the first axis, block of the second, observation, node
+  total = z.new_zeros((p, k, k, q, q))
+  chunk = _KDE_MEM_BUDGET_BYTES // (6 * p * k * k * q * z.element_size())
+  chunk = max(chunk - chunk % _KDE_SEGMENT, min(chunk, _KDE_SEGMENT), 1)
+  for part in z.split(chunk, dim=1):
+    d0 = part[:, None, None, :, 0] - center.view(k, 1, 1)
+    d1 = part[:, None, None, :, 1] - center.view(k, 1)
+    v0 = ia * d0
+    v1 = ib * d0 + ic * d1
+    r = (-0.25 * (v0**2 + v1**2)).unsqueeze(-1)
+    slope0 = (ia * v0 + ib * v1).unsqueeze(-1)
+    slope1 = (ic * v1).unsqueeze(-1)
+    left = torch.addcmul(r, slope0, offset.view(k, 1, 1, q)).exp()
+    right = torch.addcmul(r, slope1, offset.view(k, 1, q)).exp()
+    full = part.shape[1] // _KDE_SEGMENT
+    cut = full * _KDE_SEGMENT
+    a, b = (
+      t[..., :cut, :].unflatten(-2, (full, _KDE_SEGMENT)) for t in (left, right)
+    )
+    total += (a.mT @ b).sum(-3) + left[..., cut:, :].mT @ right[..., cut:, :]
 
-  Evaluated in blocks of grid points rather than all at once. C++ loops one
-  grid point at a time (``tll.ipp``); the two extremes bracket the same
-  computation, because a grid point's density is a mean over the data and
-  nothing couples one grid point to another. Blocking is therefore exact,
-  and the block is sized from ``n`` and the lane count so the peak stays
-  near :data:`_KDE_MEM_BUDGET_BYTES` however wide the level is -- a fixed
-  block makes the footprint grow with both, which is what a level of a
-  large vine on a large sample runs out of memory doing.
-  """
-  # Closed forms rather than `torch.linalg.inv` / `det`: the factor is 2x2
-  # lower-triangular, and `inv` dispatches to cuSOLVER and reads its `info`
-  # back to the host -- a device synchronization for a four-element matrix.
-  rB = _chol22(B)
-  ra, rb, rc = rB[..., 0, 0], rB[..., 1, 0], rB[..., 1, 1]
-  ia = ra.reciprocal()
-  ic = rc.reciprocal()
-  ib = -rb * ia * ic
-  det_irB = ia * ic
-  # Applying the lower-triangular factor in closed form rather than as a
-  # matmul: row 0 is `ia * z0 + 0 * z1` and row 1 sums `ib * z0 + ic * z1`
-  # in that order, which is what the matmul did, without assembling the
-  # matrix or materializing a trailing axis of 2.
-  zd0 = ia[..., None] * z_data[..., 0]
-  zd1 = ib[..., None] * z_data[..., 0] + ic[..., None] * z_data[..., 1]
-  const = (_SQRT_2PI_INV * _SQRT_2PI_INV) * det_irB
-  if compile_step:
-    zg0 = ia[..., None] * z[:, 0]
-    zg1 = ib[..., None] * z[:, 0] + ic[..., None] * z[:, 1]
-    return _compiled_kde_sum()(zd0, zd1, zg0, zg1, const)
-  lanes = 1
-  for extent in z_data.shape[:-2]:
-    lanes *= int(extent)
-  block = _kde_grid_block(
-    int(z_data.shape[-2]), lanes, z_data.element_size(), int(z.shape[0])
+  out = total.permute(0, 1, 3, 2, 4).reshape(p, k * q, k * q)[:, :m, :m]
+  ia, ib, ic = (t.view(p, 1, 1) for t in (ia, ib, ic))
+  e = offset.reshape(-1)[:m]
+  # the kernel's third factor, and the normal density divided out
+  log_scale = 0.5 * (
+    nodes[:, None] ** 2
+    + nodes**2
+    - (ia * e[:, None]) ** 2
+    - (ib * e[:, None] + ic * e) ** 2
   )
-  out = []
-  for lo in range(0, z.shape[0], block):
-    zb = z[lo : lo + block]
-    zg0 = ia[..., None] * zb[:, 0]
-    zg1 = ib[..., None] * zb[:, 0] + ic[..., None] * zb[:, 1]
-    out.append(_kde_sum(zd0, zd1, zg0, zg1, const))
-  return torch.cat(out, dim=-1) if len(out) > 1 else out[0]
+  return out * log_scale.exp() * (ia * ic / n)
 
 
 # --------------------------------------------------------------------------- #
@@ -738,12 +727,9 @@ def _swaps_pair(data: Tensor) -> Tensor:
 
 
 def _latent_z(
-  discrete_data: Tensor,
-  B: Tensor,
-  z_data: Tensor,
-  lanes: Sequence[int] | None,
+  data: Tensor, h2: Tensor, z: Tensor, lanes: Sequence[int] | None
 ) -> Tensor:
-  """``z_data`` with each discrete lane's sample replaced by its latent one.
+  """``z`` with each discrete lane's sample replaced by its latent one.
 
   Reuses the compiled draw, as structure selection reuses ``wdm``: it is a
   stochastic iterative reconstruction over a spatial index, and reproducing it
@@ -755,49 +741,36 @@ def _latent_z(
 
   Parameters
   ----------
-  discrete_data : Tensor, shape (n, 4) or (P, n, 4), dtype float
+  data : Tensor, shape (P, n, 4), dtype float
       ``[u1, u2, u1^-, u2^-]``, one block per lane.
-  B : Tensor, shape (2, 2) or (P, 2, 2), dtype float
+  h2 : Tensor, shape (P,), dtype float
       The bandwidths selected from the jittered ranks.
-  z_data : Tensor, shape (n, 2) or (P, n, 2), dtype float
+  z : Tensor, shape (P, n, 2), dtype float
       The ranks on the normal scale.
   lanes : sequence of int, or None
-      The discrete lanes of a stack; ``None`` means every lane.
+      The discrete lanes; ``None`` means every lane.
 
   Returns
   -------
-  Tensor
-      ``z_data``'s shape, discrete lanes replaced.
+  Tensor, shape (P, n, 2)
+      ``z``, discrete lanes replaced.
   """
   from ..core.extend import to_numpy
   from ..pyvinecopulib_ext import find_latent_sample
 
-  stacked = discrete_data.ndim == 3
-  data = discrete_data if stacked else discrete_data.unsqueeze(0)
-  bw = B if stacked else B.unsqueeze(0)
   idx = list(range(data.shape[0])) if lanes is None else list(lanes)
   host = to_numpy(data[idx])
-  # The product crosses to the host and the root is taken there, as the
-  # single-pair fit always took it, so a lane draws with the same `b` either
-  # way.
-  prods = (bw[idx, 0, 0] * bw[idx, 1, 1]).tolist()
+  widths = h2[idx].tolist()
 
-  def draw(k: int) -> np.ndarray:
-    return find_latent_sample(host[k], float(prods[k]) ** 0.25)
+  def draw(i: int) -> np.ndarray:
+    return find_latent_sample(host[i], math.sqrt(widths[i]))
 
-  if len(idx) == 1:
-    latents = [draw(0)]
-  else:
-    workers = min(len(idx), os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-      latents = list(pool.map(draw, range(len(idx))))
-  z = _qnorm(
-    torch.as_tensor(np.stack(latents), dtype=z_data.dtype, device=z_data.device)
-  )
-  if not stacked:
-    return z[0]
-  at = torch.tensor(idx, dtype=torch.long, device=z_data.device)
-  return z_data.index_copy(0, at, z)
+  workers = min(len(idx), os.cpu_count() or 1)
+  with ThreadPoolExecutor(max_workers=workers) as pool:
+    latents = np.stack(list(pool.map(draw, range(len(idx)))))
+  at = torch.tensor(idx, device=z.device)
+  latent = torch.as_tensor(latents, dtype=z.dtype, device=z.device)
+  return z.index_copy(0, at, _qnorm(latent))
 
 
 def fit_tll_constant(
@@ -825,7 +798,7 @@ def fit_tll_constant(
       the fit runs on the *latent* sample recovered from it rather than on the
       ranks, which is what ``TllBicop::fit`` does: the bandwidth is selected
       from the jittered ranks and only then is the latent sample drawn, with
-      ``(B00 * B11) ** 0.25`` as its own bandwidth and ``B`` left as selected.
+      its square root as the draw's own.
     discrete_lanes: which lanes of a stacked ``u`` are discrete, so that only
       those draw a latent sample; ``None`` means every lane.
     compile_fit: fuse the bandwidth search's per-pass body with
@@ -863,17 +836,22 @@ def fit_tll_constant(
   if mult <= 0:
     raise ValueError(f"mult must be > 0; got {mult}")
   dtype, device = u.dtype, u.device
+  shape = u.shape[:-2]
+  u = u.reshape(-1, *u.shape[-2:])
 
   # Each pair is fitted in its own order and its grid transposed back, as
   # ``TllBicop::fit`` does, so a pair and its flip are the same fit: the
   # estimate's arithmetic is not symmetric in its two arguments, and a vine's
   # later trees amplify a difference in its last bits.
-  swapped = _swaps_pair(u if discrete_data is None else discrete_data)
-  u = torch.where(swapped[..., None, None], u.flip(-1), u)
-  if discrete_data is not None:
+  if discrete_data is None:
+    swapped = _swaps_pair(u)[:, None, None]
+  else:
+    discrete_data = discrete_data.reshape(-1, u.shape[1], 4)
+    swapped = _swaps_pair(discrete_data)[:, None, None]
     discrete_data = torch.where(
-      swapped[..., None, None], discrete_data[..., [1, 0, 3, 2]], discrete_data
+      swapped, discrete_data[..., [1, 0, 3, 2]], discrete_data
     )
+  u = torch.where(swapped, u.flip(-1), u)
 
   # Pseudo-observations + qnorm to z-space.
   # On a discrete edge these ranks only select the bandwidth; see
@@ -882,11 +860,11 @@ def fit_tll_constant(
   # would select another bandwidth by how their tensor was laid out.
   z_data = _qnorm(_to_pseudo_obs(u, discrete_data, discrete_lanes)).contiguous()
 
-  # Bandwidth selection.
-  B = _select_bandwidth_constant(z_data, compile_step=compile_fit) * mult
+  h2, rho = _select_bandwidth_constant(z_data, compile_step=compile_fit)
+  h2 = h2 * mult
 
   if discrete_data is not None:
-    z_data = _latent_z(discrete_data, B, z_data, discrete_lanes)
+    z_data = _latent_z(discrete_data, h2, z_data, discrete_lanes)
 
   # Storage and KDE-eval grids come from the centralized factory on
   # InterpolationGrid2D so any future grid type lives in one place.
@@ -900,30 +878,11 @@ def fit_tll_constant(
   kde_points = InterpolationGrid2D.make_kde_eval_points(
     grid_type, grid_size, dtype=dtype, device=device
   )
-
-  # Expand grid (row-major matches the C++ Eigen::Map<...>().transpose()
-  # reshape in TllBicop::fit at the values-assembly step).
-  g_i = kde_points.repeat_interleave(grid_size)
-  g_j = kde_points.repeat(grid_size)
-  grid_2d = torch.stack([g_i, g_j], dim=-1)
-  z = _qnorm(grid_2d)
-
-  # Local-constant KDE on the z-scale grid.
-  f0 = _fit_local_likelihood_constant(z, z_data, B, compile_step=compile_fit)
-
-  # Transform z-space density to copula-scale density.
-  phi_z = (
-    torch.exp(-0.5 * (z[:, 0] ** 2 + z[:, 1] ** 2))
-    * _SQRT_2PI_INV
-    * _SQRT_2PI_INV
-  )
-  c = f0 / phi_z
-  values = c.reshape((*c.shape[:-1], grid_size, grid_size))
+  values = _kernel_sum(_qnorm(kde_points), z_data, h2, rho)
   # contiguous, since `where` keeps a transposed operand's layout and the
   # normalization reduces along the grid's lines
-  values = torch.where(
-    swapped[..., None, None], values.transpose(-1, -2), values
-  ).contiguous()
+  values = torch.where(swapped, values.mT, values).contiguous()
+  values = values.reshape(*shape, grid_size, grid_size)
 
   # The canonical TorchTllBicop builds an InterpolationGrid2D from
   # (grid_points, values) with norm_maxiter=2000 — that's what matches C++

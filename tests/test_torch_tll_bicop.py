@@ -909,61 +909,90 @@ def test_win_smoother_batches_over_leading_dims() -> None:
     )
 
 
-def test_kde_grid_block_bounds_the_working_set() -> None:
-  """The grid block shrinks as the level grows, so the peak does not.
-
-  The kernel evaluation holds six ``(lanes, block, n)`` temporaries, so a
-  fixed block makes peak memory grow with both the sample and the level
-  width. Sizing the block from those two instead keeps the product -- and
-  so the footprint -- inside one budget however wide the level is.
-  """
-  from pyvinecopulib.torch._bicop_fit_tll import (
-    _KDE_MEM_BUDGET_BYTES,
-    _kde_grid_block,
-  )
-
-  grid = 900
-  for n, lanes in ((1000, 1), (12000, 1), (12000, 19), (20000, 24)):
-    block = _kde_grid_block(n, lanes, 8, grid)
-    assert 1 <= block <= grid
-    # The bound the sizing exists to hold, except where it has already
-    # bottomed out at a single grid point.
-    if block > 1:
-      assert 6 * 8 * block * n * lanes <= _KDE_MEM_BUDGET_BYTES
-
-  # Wider levels and longer samples both shrink it, never the reverse.
-  assert _kde_grid_block(12000, 19, 8, grid) < _kde_grid_block(
-    12000, 1, 8, grid
-  )
-  assert _kde_grid_block(20000, 1, 8, grid) <= _kde_grid_block(1000, 1, 8, grid)
-  # A small problem is not blocked at all.
-  assert _kde_grid_block(200, 1, 8, grid) == grid
+def _direct_kernel_sum(
+  nodes: torch.Tensor, z: torch.Tensor, h2: torch.Tensor, rho: torch.Tensor
+) -> torch.Tensor:
+  """The kernel estimate over the normal density, one kernel per grid point."""
+  s2 = h2 * (1.0 - rho**2)
+  d0 = nodes[:, None, None] - z[:, 0]
+  d1 = nodes[None, :, None] - z[:, 1]
+  quad = (d0**2 - 2.0 * rho * d0 * d1 + d1**2) / s2
+  normal = nodes[:, None, None] ** 2 + nodes[None, :, None] ** 2
+  det = torch.sqrt(h2 * s2)
+  return torch.exp(0.5 * (normal - quad)).mean(-1) / det
 
 
-@pytest.mark.parametrize("budget", [1 << 20, 8 << 20, 1 << 30])
-def test_kde_grid_block_does_not_change_the_fit(
-  budget: int, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+  ("dtype", "rtol"), [(torch.float64, 1e-12), (torch.float32, 2e-5)]
+)
+@pytest.mark.parametrize("grid_type", ["normal", "linear"])
+def test_kernel_sum_matches_a_direct_sum(
+  grid_type: str,
+  dtype: torch.dtype,
+  rtol: float,
+  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """Blocking the grid axis is exact, so the budget cannot move a value.
+  """Factorizing the kernel, blocks and segments included, moves no estimate.
 
-  Grid points do not interact -- each one's density is a mean over the data
-  -- so the block is a scheduling choice and nothing else. Pinned at zero
-  because anything looser would let a real coupling hide.
+  The number of blocks an axis is split into and the memory budget decide how
+  the sum is organized and nothing else, so every block count is checked
+  against the plain sum, on a sample that fills one segment and leaves a
+  remainder.
   """
-  from pyvinecopulib.torch import _bicop_fit_tll
+  from pyvinecopulib.torch import _bicop_fit_tll as fit
+  from pyvinecopulib.torch._bicop_interp import InterpolationGrid2D
 
-  u = torch.from_numpy(
-    pv.Bicop(family=pv.families.gaussian, parameters=np.array([[0.5]])).sample(
-      1500, seeds=[1, 2, 3]
-    )
+  m = 13
+  points = InterpolationGrid2D.make_kde_eval_points(
+    grid_type, m, dtype=torch.float64, device="cpu"
   )
-  # The module, not this file's same-named helper: the old module name
-  # shadowed it here, which the rename made visible.
-  monkeypatch.setattr(_bicop_fit_tll, "_KDE_MEM_BUDGET_BYTES", 1 << 30)
-  _, reference = _bicop_fit_tll.fit_tll_constant(u)
-  monkeypatch.setattr(_bicop_fit_tll, "_KDE_MEM_BUDGET_BYTES", budget)
-  _, got = _bicop_fit_tll.fit_tll_constant(u)
-  torch.testing.assert_close(got, reference, atol=0.0, rtol=0.0)
+  nodes = torch.special.ndtri(points)
+  rng = np.random.default_rng(3)
+  z = torch.from_numpy(rng.standard_normal((2, 1500, 2)))
+  h2 = torch.tensor([0.3, 0.8], dtype=torch.float64)
+  rho = torch.tensor([-0.6, 0.2], dtype=torch.float64)
+  want = torch.stack(
+    [_direct_kernel_sum(nodes, z[i], h2[i], rho[i]) for i in range(2)]
+  )
+  nodes, z, h2, rho = (t.to(dtype) for t in (nodes, z, h2, rho))
+  for k in range(1, m + 1):
+    got = fit._block_kernel_sum(nodes, z, h2, rho, k)
+    torch.testing.assert_close(
+      got, want.to(dtype), rtol=rtol, atol=rtol, msg=f"{k} blocks"
+    )
+  monkeypatch.setattr(fit, "_KDE_MEM_BUDGET_BYTES", 1 << 16)
+  torch.testing.assert_close(
+    fit._kernel_sum(nodes, z, h2, rho), want.to(dtype), rtol=rtol, atol=rtol
+  )
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("h2", [1e-1, 1e-2, 1e-4])
+def test_kernel_sum_never_overflows(h2: float, dtype: torch.dtype) -> None:
+  """Strong dependence and a small bandwidth still leave a finite estimate.
+
+  The factors grow with the distance from a node to its block's center over
+  the bandwidth, so the number of blocks has to follow the bandwidth. Lanes
+  that need different numbers are evaluated in one call.
+  """
+  from pyvinecopulib.torch._bicop_fit_tll import _kernel_sum
+
+  nodes = torch.linspace(-3.25, 3.25, 30, dtype=torch.float64)
+  rng = np.random.default_rng(5)
+  z = rng.standard_normal((2, 2000, 2))
+  z[..., 1] = 0.95 * z[..., 0] + np.sqrt(1 - 0.95**2) * z[..., 1]
+  zt = torch.from_numpy(z)
+  bandwidths = torch.tensor([h2, 0.5], dtype=torch.float64)
+  rho = torch.tensor([0.95, 0.95], dtype=torch.float64)
+  got = _kernel_sum(
+    nodes.to(dtype), zt.to(dtype), bandwidths.to(dtype), rho.to(dtype)
+  )
+  want = torch.stack(
+    [_direct_kernel_sum(nodes, zt[i], bandwidths[i], rho[i]) for i in range(2)]
+  )
+  assert torch.isfinite(got).all()
+  tol = 1e-11 if dtype == torch.float64 else 5e-4
+  torch.testing.assert_close(got, want.to(dtype), rtol=tol, atol=tol)
 
 
 def test_ace_freezes_each_lane_independently() -> None:
