@@ -1769,7 +1769,7 @@ Key surface:
     rather than exactly. From `2**16` queries on, the search reads `O(sqrt(m))`
     entries of the table per query in two stages, instead of blending whole
     lines of it into an `(N, n, m)` strip, which takes fewer launches: on a GPU
-    that is worth 3x and half the memory at `n = 100000`.
+    that is worth about 2x and half the memory at `n = 100000`.
     The tables are buffers, so `_tables` rebuilds them in-graph when `values`
     starts tracking grad after construction.
   - `rect_prob` / `cond_interval_prob` — the two `BicopBase` hooks, overridden
