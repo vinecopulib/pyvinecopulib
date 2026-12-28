@@ -21,6 +21,7 @@ to this file.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -305,7 +306,6 @@ def _cond_strip(
   t: Tensor,
   fixed_axis: int,
   m: int,
-  floor: bool = True,
 ) -> Tensor:
   """The conditional density along the free axis, as ``(N, n, m)``.
 
@@ -327,8 +327,7 @@ def _cond_strip(
     idx_hi = (cell + 1).unsqueeze(1).expand(n_batch, m, n)
     v_lo = values.gather(dim=2, index=idx_lo).transpose(1, 2)
     v_hi = values.gather(dim=2, index=idx_hi).transpose(1, 2)
-  strip = torch.lerp(v_lo, v_hi, t)
-  return strip.clamp_min(0.0) if floor else strip
+  return torch.lerp(v_lo, v_hi, t).clamp_min(0.0)
 
 
 def inverse_integrate_1d_batched(
@@ -344,16 +343,13 @@ def inverse_integrate_1d_batched(
   The stacked twin of :meth:`InterpolationGrid2D.inverse_integrate_1d`. The
   conditional density along the free axis is the knot vector interpolated at
   the conditioning value, so the conditional cdf is piecewise quadratic and
-  inverts cell by cell: cumulative trapezoidal masses, ``searchsorted`` for
-  the bracketing cell, then a numerically stable quadratic root clamped to it.
+  inverts cell by cell: a search for the bracketing cell, then a numerically
+  stable quadratic root clamped to it.
 
-  Unlike the forward direction there is no O(1) lookup to be had -- locating
-  the bracketing cell needs the conditional cumulative along the whole free
-  axis -- so the ``(N, n, m)`` strip is unavoidable and is what bounds this
-  function's memory. The *cumulative* need not be quadratured, though: given
-  the prefix table, blending its two bracketing lines is the same quantity as
-  integrating the blended knots, and agrees to 2e-16 while costing a gather
-  instead of a trapezoid and a scan.
+  Integration is linear, so the conditional cumulative at a knot is the blend
+  of two entries of the prefix table. Given the table, the search reads
+  ``O(sqrt(m))`` of them per query; without it, the cumulative is quadratured
+  along the whole free axis, as an ``(N, n, m)`` strip.
 
   Parameters
   ----------
@@ -369,8 +365,8 @@ def inverse_integrate_1d_batched(
       Whether the grid is uniform, enabling O(1) cell lookup.
   cum : Tensor, shape (N, m, m), or None, optional
       The prefix-integral table matching ``cond_var`` (``sy`` for 1, ``sx``
-      for 2). Supplied, the conditional cumulative is read off it; otherwise
-      it is quadratured from the knots.
+      for 2), or ``None`` to quadrature the conditional cumulative from the
+      knots.
 
   Returns
   -------
@@ -387,29 +383,46 @@ def inverse_integrate_1d_batched(
   cond = cond.nan_to_num(0.5).clamp(0.0, 1.0)
   p = trim(p.nan_to_num(0.5), TENSOR_NS)
 
-  fixed_axis = 1 if cond_var == 1 else 2
   cell = _batched_cell_index(grid_points, cond, is_linear)
   g_lo = grid_points[cell]
   t = ((cond - g_lo) / (grid_points[cell + 1] - g_lo)).unsqueeze(-1)
-  knots = _cond_strip(values, cell, t, fixed_axis, m)
+  p = p.unsqueeze(-1)
 
-  if cum is not None:
-    incl = _cond_strip(cum, cell, t, fixed_axis, m, floor=False)[..., 1:]
-  else:
+  # The cell is the number of knots, past the first, whose cumulative is below
+  # the target; the last knot's is the total, which no target exceeds but by
+  # rounding.
+  if cum is None:
+    knots = _cond_strip(values, cell, t, cond_var, m)
     dg = grid_points[1:] - grid_points[:-1]
-    incl = (0.5 * (knots[..., :-1] + knots[..., 1:]) * dg).cumsum(dim=-1)
-  target = (p * incl[..., -1]).unsqueeze(-1)
-  # The trimmed target is strictly below the total, so k <= m - 2 holds.
-  k = torch.searchsorted(incl.contiguous(), target).clamp(0, m - 2)
+    mass = 0.5 * (knots[..., :-1] + knots[..., 1:]) * dg
+    incl = torch.nn.functional.pad(mass.cumsum(dim=-1), (1, 0))
+    target = p * incl[..., -1:]
+    k = (torch.searchsorted(incl, target) - 1).clamp(0, m - 2)
+    below = incl.gather(-1, k)
+    v_k, v_k1 = knots.gather(-1, k), knots.gather(-1, k + 1)
+  else:
+    # strides between grid lines and along one, in the flattened stack
+    line, step = (m, 1) if cond_var == 1 else (1, m)
+    pair = torch.arange(values.shape[0], device=values.device)
+    start = (pair[:, None] * m**2 + cell * line).unsqueeze(-1)
 
-  v_k = knots.gather(-1, k).squeeze(-1)
-  v_k1 = knots.gather(-1, k + 1).squeeze(-1)
-  below = torch.where(
-    (k > 0).squeeze(-1),
-    incl.gather(-1, (k - 1).clamp_min(0)).squeeze(-1),
-    torch.zeros_like(v_k),
+    def at(table: Tensor, knot: Tensor | int) -> Tensor:
+      flat, lo = table.reshape(-1), start + knot * step
+      return torch.lerp(flat[lo], flat[lo + line], t)
+
+    target = p * at(cum, m - 1)
+    # every `width`-th knot first, then the ones between two of those
+    width = math.isqrt(m)
+    ahead = torch.arange(width, m - 1, width, device=values.device)
+    k = width * (at(cum, ahead) < target).sum(-1, keepdim=True)
+    ahead = (k + torch.arange(1, width, device=values.device)).clamp(max=m - 1)
+    k = (k + (at(cum, ahead) < target).sum(-1, keepdim=True)).clamp(max=m - 2)
+    below = at(cum, k)
+    v_k = at(values, k).clamp_min(0.0)
+    v_k1 = at(values, k + 1).clamp_min(0.0)
+  k, target, below, v_k, v_k1 = (
+    a.squeeze(-1) for a in (k, target, below, v_k, v_k1)
   )
-  k = k.squeeze(-1)
   dg_k = grid_points[k + 1] - grid_points[k]
 
   # Solve target = below + v_k s + (v_k1 - v_k) / (2 dg_k) s^2 for s in
@@ -418,7 +431,7 @@ def inverse_integrate_1d_batched(
   # point is a quantile and the left endpoint is the smallest.
   a = (v_k1 - v_k) / (2.0 * dg_k)
   b = v_k
-  c = below - target.squeeze(-1)
+  c = below - target
   denom = b + (b * b - 4.0 * a * c).clamp_min(0.0).sqrt()
   # Exact: these two guard a division, so what matters is whether the
   # denominator is the value that cannot be divided by, not whether it is

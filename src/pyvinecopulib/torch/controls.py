@@ -152,10 +152,9 @@ default="tau"
       ``True``, including for discrete vines.
 
       What it is worth is ``cdf`` and ``hfunc*``: 8x and 2.6x at ``n = 1000``,
-      103x and 4x at ``n = 20000``. ``hinv*`` read a table only to locate the
-      cell they invert in, and gain nothing -- within 1.2x either way to
-      ``n = 20000``, and 1.7x slower for ``hinv1`` at ``n = 200000``, which is
-      the one reason to turn it off. ``pdf`` does not read the tables at all.
+      103x and 4x at ``n = 20000``. ``hinv*`` read a table to locate the cell
+      they invert in, which gains nothing at ``n = 1000`` and 10x at
+      ``n = 200000`` on a GPU. ``pdf`` does not read the tables at all.
   compile : bool, default=False
       If ``True``, wrap the batched cascades in
       :func:`torch.compile` with ``dynamic=False``. Inductor fuses the

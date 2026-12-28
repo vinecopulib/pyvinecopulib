@@ -241,27 +241,36 @@ def test_cached_integrals_smoke() -> None:
     assert (out >= 0.0).all() and (out <= 1.0).all()
 
 
-def test_cached_and_uncached_hinv_agree() -> None:
+@pytest.mark.parametrize("m", [2, 3, 5, 16, 30, 31])
+@pytest.mark.parametrize("massless", [False, True])
+def test_cached_and_uncached_hinv_agree(m: int, massless: bool) -> None:
   """``hinv1`` / ``hinv2`` invert the same quadratic in either mode.
 
-  Locating the bracketing cell of the inverse needs the conditional cumulative
-  along the whole free axis, so unlike ``hfunc1`` / ``hfunc2`` there is no O(1)
-  exact lookup to cache. What the prefix tables do buy is that cumulative:
-  integration is linear, so blending two of their lines is the same quantity as
-  quadraturing the blended knots, and the two modes differ only in rounding.
+  Integration is linear, so blending two lines of a prefix table is the same
+  quantity as quadraturing the blended knots, and the two modes differ only in
+  rounding. The cached one searches the table instead of the whole line, which
+  has to find the same cell for any number of knots, across lines and cells
+  that carry no mass, and for a missing value.
   """
-  cop = pv.Bicop(family=pv.families.gaussian, parameters=np.array([[0.6]]))
-  u_fit = cop.sample(2000, seeds=[1, 2, 3])
-  cop_tll = fit_tll_bicop(u_fit)
-
-  bc_bisect = TorchTllBicop.from_bicop(cop_tll, cache_integrals=False)
-  bc_cached = TorchTllBicop.from_bicop(cop_tll, cache_integrals=True)
-
-  u_t = torch.from_numpy(eval_grid(500, seed=77))
+  rng = np.random.default_rng(m)
+  values = torch.from_numpy(rng.uniform(size=(m, m)) ** 4)
+  if massless:
+    values[m // 2] = 0.0
+    values[:, m // 2 : m // 2 + 3] = 0.0
+  points = torch.linspace(0.0, 1.0, m, dtype=torch.float64) ** 1.5
+  modes = [
+    TorchTllBicop(points, values, cache_integrals=cached, norm_maxiter=0)
+    for cached in (False, True)
+  ]
+  u = torch.from_numpy(eval_grid(500, seed=77))
+  u[0, 0] = u[1, 1] = torch.nan
   for which in ("hinv1", "hinv2"):
-    out_bisect = getattr(bc_bisect, which)(u_t)
-    out_cached = getattr(bc_cached, which)(u_t)
-    torch.testing.assert_close(out_cached, out_bisect, atol=1e-12, rtol=0.0)
+    uncached, cached = (getattr(bc, which)(u) for bc in modes)
+    torch.testing.assert_close(
+      cached, uncached, atol=1e-12, rtol=0.0, equal_nan=True
+    )
+    assert cached[:2].isnan().all()
+    assert cached[2:].isfinite().all()
 
 
 def test_independent_bicop() -> None:

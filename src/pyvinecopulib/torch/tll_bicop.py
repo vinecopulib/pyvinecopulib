@@ -1111,10 +1111,9 @@ class TorchTllBicop(BicopBase[torch.Tensor], torch.nn.Module):
     the piecewise-quadratic conditional distribution function, as
     ``inverse_integrate_1d`` implements it (vinecopulib#691).
     """
-    # Always the closed-form inversion: locating the bracketing cell needs the
-    # conditional cumulative along the whole free axis, so there is no O(1)
-    # lookup to cache. A prefix table holds that cumulative, so pass it when
-    # there is one -- the same quantity, a gather rather than a scan.
+    # Always the closed-form inversion. Locating the bracketing cell searches
+    # the conditional cumulative, which a prefix table holds: pass it when there
+    # is one, so that the search reads a few entries of it.
     cum = None if self._sy is None else self._tables()[cond_var - 1]
     return self.interp_grid.inverse_integrate_1d(u, cond_var, cum).clamp(
       0.0, 1.0
