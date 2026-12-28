@@ -50,27 +50,12 @@ class FitControlsTorchBicop:
       thing. The search it costs is not what any of these evaluations spend
       their time on -- measured at ``n = 200000``, ``"linear"`` is 1.35x on
       ``pdf`` and within 1.05x on ``cdf`` / ``hfunc*`` / ``hinv*``.
-  compile_fit : bool, default=False
-      *TLL only.* Fuse each round of the bandwidth search with
-      ``torch.compile``. On a GPU that halves the search up to ``n = 5000``,
-      which makes a whole pair fit 1.1x to 1.3x faster; at ``n = 20000`` a
-      wide tree level fits slower with it.
-
-      Off by default because compiling takes over ten seconds in every
-      process, which only thousands of fits earn back. The same trade as
-      ``FitControlsTorchVinecop.compile``, which fuses the evaluation
-      cascades.
-
-      Fusion reorders the arithmetic, so the fitted grid moves by about
-      1e-15, and the search can take a round more or less. The ``Bicop``
-      parity check is unaffected.
   """
 
   # TLL-only
   grid_size: int = 30
   mult: float = 1.0
   grid_type: str = "normal"
-  compile_fit: bool = False
 
   def to_dict(self) -> dict[str, Any]:
     """Return the settings as a plain dictionary.

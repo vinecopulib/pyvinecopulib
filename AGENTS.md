@@ -1751,15 +1751,6 @@ Key surface:
   resolves the same way it does for a continuous vine.
 - `FitControlsTorchBicop` / `FitControlsTorchVinecop` — fit-time
   dataclasses. Notable knobs:
-  - `compile_fit` — off by default; fuses each round of the bandwidth search
-    with `torch.compile`. That halves the search up to `n = 5000`, worth 1.1x
-    to 1.3x on a whole pair fit, and is slower than the eager round for a wide
-    level at `n = 20000`. Off because compiling takes ~14 s, which only
-    thousands of calls earn back. Compiled with `dynamic=True`
-    on purpose: a `d = 20` vine presents 19 lane counts, static shapes
-    would exceed `cache_size_limit` (8) and drop the widest levels back to
-    eager in silence, and raising that limit from a library would reach
-    every other compiled function in the process.
   - `cache_integrals` — default `True`; precomputes three `(m, m)`
     cumulative-trapezoid **prefix** tables (`sy`, `sx`, `p`), from which
     `cdf` / `hfunc*` read their value in closed form. The reconstruction is

@@ -1040,69 +1040,6 @@ def test_from_data_batched_matches_the_per_pair_loop(n: int) -> None:
     )
 
 
-@pytest.mark.compile
-def test_compile_fit_matches_the_eager_fit() -> None:
-  """Fusing the bandwidth search does not move the fit off the C++ check.
-
-  Fusion reorders the arithmetic, so this is not bit-identical and cannot
-  be: the grid moves by ~1e-15 and, since the search settles at the float64
-  noise floor, a lane's number of rounds can change with it. What has
-  to hold is the check that binds every other fit -- the compiled grid
-  against ``pv.Bicop.from_data`` at 1e-11 -- and agreement with the eager
-  torch fit well inside it.
-  """
-  u = pv.Bicop(
-    family=pv.families.gaussian, parameters=np.array([[0.6]])
-  ).sample(500, seeds=[1, 2, 3])
-  eager = TorchTllBicop.from_data(u, FitControlsTorchBicop())
-  fused = TorchTllBicop.from_data(u, FitControlsTorchBicop(compile_fit=True))
-  ref = fit_tll_bicop(u).parameters
-  np.testing.assert_allclose(
-    fused.interp_grid.values.numpy(), ref, atol=1e-11, rtol=1e-11
-  )
-  np.testing.assert_allclose(
-    fused.interp_grid.values.numpy(),
-    eager.interp_grid.values.numpy(),
-    atol=1e-11,
-    rtol=1e-11,
-  )
-
-
-@pytest.mark.compile
-def test_compile_fit_batches_over_a_pair_axis() -> None:
-  """The fused round takes a lane count it was not compiled for.
-
-  A vine hands the round one width per tree level, so specializing on each
-  would exceed the compiler's variant cache and drop the widest levels back
-  to eager without saying so. The round is compiled with dynamic shapes for
-  that reason, and this is what would notice if it stopped being.
-  """
-  rhos = [-0.5, 0.2, 0.8]
-  us = [
-    pv.Bicop(family=pv.families.gaussian, parameters=np.array([[r]])).sample(
-      400, seeds=[3, 4, 5]
-    )
-    for r in rhos
-  ]
-  controls = FitControlsTorchBicop(compile_fit=True)
-  # Two different widths through one compiled round, then a single pair.
-  wide = TorchTllBicop.from_data_batched(
-    torch.from_numpy(np.stack(us)), controls
-  )
-  narrow = TorchTllBicop.from_data_batched(
-    torch.from_numpy(np.stack(us[:2])), controls
-  )
-  for i, u in enumerate(us[:2]):
-    solo = TorchTllBicop.from_data(u, controls)
-    for got in (wide[i], narrow[i]):
-      torch.testing.assert_close(
-        got.interp_grid.values,
-        solo.interp_grid.values,
-        atol=1e-11,
-        rtol=1e-11,
-      )
-
-
 def test_from_data_batched_matches_cpp() -> None:
   """The batched fit clears the same C++ check the single-pair fit does.
 

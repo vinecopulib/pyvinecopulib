@@ -29,7 +29,7 @@ from __future__ import annotations
 import functools
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
@@ -264,34 +264,7 @@ def _ace_settled(before: Tensor, after: Tensor) -> Tensor:
   return (after - before).abs() <= 4 * torch.finfo(after.dtype).eps
 
 
-_AceRound = Callable[[Tensor, Tensor, Tensor, int], "tuple[Tensor, Tensor]"]
-
-#: The compiled :func:`_ace_round`, built on first use. Compiling costs seconds
-#: of Inductor, so it is not paid by a process that never asks for it.
-_COMPILED_ACE_ROUND: _AceRound | None = None
-
-
-def _compiled_ace_round() -> _AceRound:
-  """:func:`_ace_round` fused into a few kernels, compiled once per process.
-
-  ``dynamic=True`` because a vine hands the round one lane count per tree
-  level -- nineteen of them at ``d = 20``. Specializing on each would exceed
-  ``torch._dynamo.config.cache_size_limit`` (8 by default) and silently drop
-  the widest levels back to eager, and raising that limit from inside a
-  library would reach every other compiled function in the process.
-
-  Returns
-  -------
-  callable
-      The compiled round, with :func:`_ace_round`'s signature.
-  """
-  global _COMPILED_ACE_ROUND  # noqa: PLW0603
-  if _COMPILED_ACE_ROUND is None:
-    _COMPILED_ACE_ROUND = torch.compile(_ace_round, dynamic=True)
-  return _COMPILED_ACE_ROUND
-
-
-def _pairwise_mcor(x: Tensor, *, compile_step: bool = False) -> Tensor:
+def _pairwise_mcor(x: Tensor) -> Tensor:
   """Maximal correlation of each pair, by alternating conditional expectations.
 
   ``tools_stats::pairwise_mcor`` for unweighted data. Its inner loop always
@@ -307,8 +280,6 @@ def _pairwise_mcor(x: Tensor, *, compile_step: bool = False) -> Tensor:
   ----------
   x : Tensor, shape (P, n, 2), dtype float
       The pairs. Their order matters only through the ranks.
-  compile_step : bool, default=False
-      Fuse each round with ``torch.compile``.
 
   Returns
   -------
@@ -329,13 +300,12 @@ def _pairwise_mcor(x: Tensor, *, compile_step: bool = False) -> Tensor:
   first, second = rank.flip(1).gather(-1, order).unbind(1)
   phi = _normalize(at.to(x.dtype).expand(lanes, n))
 
-  step = _compiled_ace_round() if compile_step else _ace_round
   work = torch.arange(lanes)
   last = torch.full((1, lanes), math.nan, dtype=x.dtype)
   for _ in range(_ACE_ROUNDS // _ACE_ROUNDS_PER_LOOK):
     trace = []
     for _ in range(_ACE_ROUNDS_PER_LOOK):
-      phi, mcor = step(phi, first, second, wl)
+      phi, mcor = _ace_round(phi, first, second, wl)
       trace.append(mcor)
     seen = torch.cat([last, torch.stack(trace).cpu()])
     settled = _ace_settled(seen[:-1], seen[1:])
@@ -363,9 +333,7 @@ def _pearson_cor(x: Tensor) -> Tensor:
   return (x0 * x1).sum(-1) / ((x0**2).sum(-1).sqrt() * (x1**2).sum(-1).sqrt())
 
 
-def _select_bandwidth_constant(
-  z: Tensor, *, compile_step: bool = False
-) -> tuple[Tensor, Tensor]:
+def _select_bandwidth_constant(z: Tensor) -> tuple[Tensor, Tensor]:
   """Bandwidth of the constant-method local-likelihood KDE.
 
   Mirrors ``TllBicop::select_bandwidth`` for ``method == "constant"``, whose
@@ -381,8 +349,6 @@ def _select_bandwidth_constant(
   ----------
   z : Tensor, shape (P, n, 2), dtype float
       The pairs' ranks on the normal scale.
-  compile_step : bool, default=False
-      As ``fit_tll_constant``'s ``compile_fit``.
 
   Returns
   -------
@@ -391,7 +357,7 @@ def _select_bandwidth_constant(
   """
   # a single observation has no correlation
   rho = _pearson_cor(z).nan_to_num(0.0).clamp(-0.95, 0.95)
-  mcor = _pairwise_mcor(z, compile_step=compile_step)
+  mcor = _pairwise_mcor(z)
   scale = (rho / mcor).abs() ** (0.5 * mcor)
   return scale * math.pow(z.shape[-2], -1.0 / 3.0), rho
 
@@ -587,7 +553,6 @@ def fit_tll_constant(
   mult: float = 1.0,
   grid_type: str = "normal",
   discrete_data: Tensor | None = None,
-  compile_fit: bool = False,
   discrete_lanes: Sequence[int] | None = None,
 ) -> tuple[Tensor, Tensor]:
   """Fit a TLL pair-copula via local-constant kernel density estimation.
@@ -609,10 +574,6 @@ def fit_tll_constant(
       its square root as the draw's own.
     discrete_lanes: which lanes of a stacked ``u`` are discrete, so that only
       those draw a latent sample; ``None`` means every lane.
-    compile_fit: fuse the bandwidth search's per-pass body with
-      ``torch.compile``. Off by default: the first call compiles for seconds,
-      which only a caller fitting many pairs in one process earns back. See
-      ``FitControlsTorchBicop.compile_fit``.
     grid_type: either ``"normal"`` (default, matches C++ — grid_points are
       ``pnorm(linspace(-3.25, 3.25, m))``) or ``"linear"`` (grid_points
       are uniformly spaced on ``[Phi(-3.25), 1-Phi(-3.25)]``, with the
@@ -667,7 +628,7 @@ def fit_tll_constant(
   # would select another bandwidth by how their tensor was laid out.
   z_data = _qnorm(_to_pseudo_obs(u, discrete_data, discrete_lanes)).contiguous()
 
-  h2, rho = _select_bandwidth_constant(z_data, compile_step=compile_fit)
+  h2, rho = _select_bandwidth_constant(z_data)
   h2 = h2 * mult
 
   if discrete_data is not None:

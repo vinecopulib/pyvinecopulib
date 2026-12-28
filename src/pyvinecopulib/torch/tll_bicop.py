@@ -623,7 +623,6 @@ class TorchTllBicop(BicopBase[torch.Tensor], torch.nn.Module):
       grid_size=controls.grid_size,
       mult=controls.mult,
       grid_type=controls.grid_type,
-      compile_fit=controls.compile_fit,
       discrete_data=u_t if lanes else None,
       discrete_lanes=lanes,
     )
@@ -724,7 +723,6 @@ class TorchTllBicop(BicopBase[torch.Tensor], torch.nn.Module):
       grid_size=controls.grid_size,
       mult=controls.mult,
       grid_type=controls.grid_type,
-      compile_fit=controls.compile_fit,
       discrete_data=u_t if discrete else None,
     )
     return cls(

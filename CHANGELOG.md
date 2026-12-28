@@ -5,6 +5,7 @@
 ### Breaking API changes in `pyvinecopulib`
 
 - Remove `core.extend.NotBatchable`: no vine is unbatchable. `batched=` chooses, per tree level, between the pair class's own stack (`_stack_pairs`, which `TorchTllBicop` supplies) and a loop over the pairs, through one cascade in `VinecopBase` that runs conditional vines too (#369).
+- Remove `FitControlsTorchBicop.compile_fit`, on `FitControlsTorchVinecop` too, with no alias: the bandwidth search no longer needs `torch.compile`, which took over ten seconds to compile and saved less than that in all but the longest runs. Drop the argument; the fit is the same to rounding (#407).
 
 ### New features in `pyvinecopulib`
 
