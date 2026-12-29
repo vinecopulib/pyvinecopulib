@@ -1854,10 +1854,12 @@ Key surface:
   backing `TorchTllBicop`; **internal** (not re-exported). Margin
   normalization uses Sinkhorn iterations to drive marginals to uniform, run
   to convergence as `InterpolationGrid` runs them: a flipped pair evaluates as
-  the original only to within the residual left. After a few passes Newton's
+  the original only to within the residual left. After 25 passes Newton's
   method on the row and column scalings finishes, as upstream's does, since
-  under strong dependence the passes alone need thousands. It takes over
-  sooner than upstream's, on the same grid to rounding, and the whole of it
+  under strong dependence the passes alone need thousands. A first try after
+  5 passes finishes nearly every fitted grid; one it does not finish goes on
+  as if it had not been tried, since on a coarse grid with a small bandwidth
+  the method can fail from there and not from the 25th pass. All of it
   runs on the host, where a few thousand numbers belong. Both lanes keep the
   normalization transposition-equivariant bit for bit: a pass and a Newton step
   each treat rows and columns alike, so a grid and its transpose normalize to
@@ -2037,7 +2039,10 @@ Round-trip / parity properties to preserve when touching numerics:
 - `batched=True` ↔ `batched=False`: numerically equivalent `pdf` /
   `rosenblatt` on the same fitted vine, and **bit-identical**
   `inverse_rosenblatt` -- its waves reorder the cells without changing what
-  any one of them computes, so that one is pinned at `atol=rtol=0`.
+  any one of them computes, so that one is pinned at `atol=rtol=0`. A wave of
+  many queries searches the prefix table where a single pair may blend whole
+  lines of it; the two can differ only where rounding decides on which side of
+  a stretch without mass a quantile falls.
 - `batched_fit=True` ↔ `batched_fit=False`: numerically equivalent, and
   **not** bit-identical on any device — unlike `inverse_rosenblatt` above,
   which is. Batching changes how many elements the bandwidth search's `pow`
