@@ -395,8 +395,7 @@ def inverse_integrate_1d_batched(
   p = p.unsqueeze(-1)
 
   # The cell is the number of knots, past the first, whose cumulative is below
-  # the target; the last knot's is the total, which no target exceeds but by
-  # rounding.
+  # the target; the last knot's is the total, which no target exceeds.
   if cum is None or cell.numel() < _SEARCH_MIN_QUERIES:
     knots = _cond_strip(values, cell, t, cond_var, m)
     if cum is None:
@@ -428,7 +427,6 @@ def inverse_integrate_1d_batched(
     ahead = base + torch.arange(width, device=values.device)
     fine = at(cum, ahead.clamp(max=m - 1))
     k = base + (fine[..., 1:] < target).sum(-1, keepdim=True)
-    k = k.clamp(max=m - 2)
     below = fine.gather(-1, k - base)
     ends = at(values, k + torch.arange(2, device=values.device))
     v_k, v_k1 = ends.clamp_min(0.0).split(1, dim=-1)

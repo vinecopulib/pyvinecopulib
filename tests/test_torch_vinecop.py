@@ -248,7 +248,10 @@ def test_batched_matches_unbatched(op: str, tol: float, cache: bool) -> None:
   )
 
 
-def test_inverse_rosenblatt_batched_matches_sequential() -> None:
+@pytest.mark.parametrize("search", [False, True])
+def test_inverse_rosenblatt_batched_matches_sequential(
+  search: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
   """The wave-scheduled inverse is a reordering, so it agrees bit-for-bit.
 
   The inverse cascade's dependency graph is actually 2-D -- a cell depends on
@@ -256,12 +259,18 @@ def test_inverse_rosenblatt_batched_matches_sequential() -> None:
   for pdf / rosenblatt does not apply, and the batched path groups cells by
   longest-path level of that graph instead. Every cell still consumes exactly
   the values it consumed sequentially, only sooner, so equality is exact rather
-  than approximate.
+  than approximate. Many queries search a pair's prefix table for the cell that
+  few read off whole lines of it, so a wave of several pairs may do the one
+  where a single pair does the other.
   """
+  from pyvinecopulib.torch import _vinecop_batched
+
   u_fit = banded_pseudo_obs(d=6, n=600, seed=302)
   cop_tll = fit_tll_vinecop(u_fit)
   bc = TorchVinecop.from_vinecop(cop_tll)
   w_t = torch.from_numpy(eval_grid(300, d=6, seed=312))
+  if search:
+    monkeypatch.setattr(_vinecop_batched, "_SEARCH_MIN_QUERIES", len(w_t) + 1)
   out_seq = bc.inverse_rosenblatt(w_t, batched=False)
   out_bat = bc.inverse_rosenblatt(w_t, batched=True)
   torch.testing.assert_close(out_bat, out_seq, atol=0.0, rtol=0.0)
