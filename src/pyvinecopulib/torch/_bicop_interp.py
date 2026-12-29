@@ -54,11 +54,11 @@ GRID_TYPES = ("normal", "linear")
 
 
 #: The passes before :func:`_newton_stack` takes over, and the most steps it
-#: takes. ``InterpolationGrid::normalize_margins`` makes 25 passes first; the
-#: two finish on the same grid to rounding, and a fitted grid is within reach
-#: of Newton's method after a few.
-_NEWTON_AFTER: int = 5
+#: takes, both as in ``InterpolationGrid::normalize_margins``; and the passes
+#: before a first try, which finishes nearly every fitted grid.
+_NEWTON_AFTER: int = 25
 _NEWTON_STEPS: int = 50
+_NEWTON_EARLY: int = 5
 
 
 def _block_pins(p: Tensor, q: Tensor) -> tuple[Tensor, Tensor]:
@@ -266,7 +266,8 @@ def normalize_stack(
   Each pair stops where the single grid stops -- once its margins' residual is
   at machine precision or, already at the level of rounding, no longer
   shrinks -- so a pair's passes, and its Newton steps after the first
-  ``_NEWTON_AFTER`` passes, are the ones its own grid earns. A grid
+  ``_NEWTON_EARLY`` or ``_NEWTON_AFTER`` passes, are the ones its own grid
+  earns. A grid
   normalizes in a stack as it does alone up to rounding, which kernels sized
   by the stack can order differently; a grid and its transpose in one stack
   normalize to transposes of each other, bit for bit.
@@ -311,13 +312,17 @@ def normalize_stack(
     if not bool(live.any()):
       break
     previous = torch.where(live, err, previous)
-    if k == _NEWTON_AFTER:
+    if k in (_NEWTON_EARLY, _NEWTON_AFTER):
       idx = live.nonzero().squeeze(-1)
-      values[idx], converged = _newton_stack(values[idx], w, _NEWTON_STEPS)
+      stepped, converged = _newton_stack(values[idx], w, _NEWTON_STEPS)
       live[idx] = ~converged
-      # the passes resume from wherever the steps left a grid
-      previous[idx] = math.inf
-      continue
+      if k == _NEWTON_AFTER:
+        # the passes resume from wherever the steps left a grid
+        values[idx] = stepped
+        previous[idx] = math.inf
+        continue
+      # a grid the first try did not finish goes on as if there were none
+      values[idx[converged]] = stepped[converged]
     # reductions rather than batched products, whose kernel, and so whose
     # rounding, can depend on how many grids the stack holds
     r2 = (values * (w / c).unsqueeze(-2)).sum(-1).clamp_min(min_mass)

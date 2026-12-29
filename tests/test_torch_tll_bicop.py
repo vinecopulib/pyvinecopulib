@@ -156,7 +156,7 @@ def _with_ties(u: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize("ties", [False, True])
-@pytest.mark.parametrize("n", [30, 500, 2000, 10000])
+@pytest.mark.parametrize("n", [30, 501, 2000, 10000])
 @pytest.mark.parametrize("rho", [0.0, 0.3, 0.6, 0.9])
 def test_from_data_matches_cpp(n: int, rho: float, ties: bool) -> None:
   """The pure-torch TLL constant fit produces the same density grid as
@@ -186,9 +186,43 @@ def test_from_data_matches_cpp(n: int, rho: float, ties: bool) -> None:
   )
 
 
+def test_from_data_matches_cpp_where_the_first_newton_try_fails() -> None:
+  """A grid that Newton's method cannot finish early is finished later.
+
+  Few nodes and a small bandwidth leave a grid of a few narrow peaks, which
+  is out of the method's reach after the first passes and not after more.
+  """
+  cop = pv.Bicop(family=pv.families.joe, parameters=np.array([[20.0]]))
+  u = cop.sample(50, seeds=[13])
+  ref = pv.Bicop(family=pv.families.tll)
+  ref.fit(
+    u,
+    pv.FitControlsBicop(nonparametric_grid_size=10, nonparametric_mult=0.25),
+  )
+  got = TorchTllBicop.from_data(u, FitControlsTorchBicop(10, 0.25))
+  np.testing.assert_allclose(
+    got.interp_grid.values.numpy(), ref.parameters, atol=1e-9, rtol=1e-9
+  )
+
+
+def test_from_data_matches_cpp_where_one_round_settles() -> None:
+  """The bandwidth search may stop after its first round, as ``Bicop``'s does.
+
+  On these ranks the first round reaches the correlation the search starts
+  from, which settles it; another round moves on to a different one.
+  """
+  u = (np.stack([np.arange(7), [0, 2, 6, 4, 1, 3, 5]], axis=1) + 1.0) / 8
+  ref = pv.Bicop(family=pv.families.tll)
+  ref.fit(u)
+  got = TorchTllBicop.from_data(u)
+  np.testing.assert_allclose(
+    got.interp_grid.values.numpy(), ref.parameters, atol=1e-11, rtol=1e-11
+  )
+
+
 @pytest.mark.parametrize("n", range(1, 21))
 def test_from_data_is_finite_on_any_sample_size(n: int) -> None:
-  """A handful of observations still fits a proper density.
+  """A handful of observations still fits a density with uniform margins.
 
   Few observations leave no room for a smoothing window, or smooth a score to
   a constant, and either way there is no maximal correlation to divide by.
@@ -199,8 +233,8 @@ def test_from_data_is_finite_on_any_sample_size(n: int) -> None:
   u = (np.stack([first, second], axis=-1) + 1.0) / (n + 1)
   for pair in TorchTllBicop.from_data_batched(u):
     values, weights = pair.interp_grid.values, pair.interp_grid.trap_weights
-    assert torch.isfinite(values).all()
-    torch.testing.assert_close(weights @ values @ weights, values.new_ones(()))
+    for margin in (values @ weights, weights @ values):
+      torch.testing.assert_close(margin, torch.ones_like(margin))
 
 
 def test_from_data_evaluates_consistently() -> None:
@@ -969,6 +1003,38 @@ def test_kernel_sum_never_overflows(h2: float, dtype: torch.dtype) -> None:
   assert torch.isfinite(got).all()
   tol = 1e-11 if dtype == torch.float64 else 5e-4
   torch.testing.assert_close(got, want.to(dtype), rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("rho", [0.0, 0.5, -0.9])
+def test_maximal_correlation_matches_the_tree_criterion(rho: float) -> None:
+  """The bandwidth search agrees with the ``"mcor"`` criterion of ``Vinecop``."""
+  from pyvinecopulib.pyvinecopulib_ext import _calculate_tree_criterion
+
+  from pyvinecopulib.torch._bicop_fit_tll import _pairwise_mcor
+
+  u = pv.Bicop(
+    family=pv.families.gaussian, parameters=np.array([[rho]])
+  ).sample(501, seeds=[1, 2, 3])
+  want = _calculate_tree_criterion(u, "mcor", np.empty(0), None)
+  got = _pairwise_mcor(torch.from_numpy(u)[None]).abs().item()
+  assert got == pytest.approx(want, abs=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_a_score_smoothed_to_a_constant_has_no_correlation(
+  dtype: torch.dtype,
+) -> None:
+  """What rounding leaves of a constant score is not taken for a signal.
+
+  A few rounds smooth the scores of these ranks to a constant, which correlates
+  with nothing. Scaled up to a score of its own, the rounding error in it would
+  give a correlation that depends on the precision.
+  """
+  from pyvinecopulib.torch._bicop_fit_tll import _pairwise_mcor
+
+  ranks = [np.arange(11), [6, 9, 2, 1, 8, 4, 5, 10, 3, 7, 0]]
+  x = torch.from_numpy(np.stack(ranks, axis=-1)).to(dtype)
+  assert _pairwise_mcor(x[None]).item() == 0.0
 
 
 @pytest.mark.parametrize("n", [600, 601])

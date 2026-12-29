@@ -219,13 +219,14 @@ def _smooth(v: Tensor, wl: int) -> Tensor:
 
 
 def _normalize(v: Tensor) -> Tensor:
-  """``v`` centered and of unit length per row; next to nothing if constant."""
+  """``v`` centered and of unit length per row, or 0 where it is constant."""
   n = v.shape[-1]
   v = v - v.mean(-1, keepdim=True)
-  # `floor` is about what rounding leaves of a constant in moving sums of a
-  # score of unit length, and too small to matter beside anything else
+  # above what rounding leaves of a constant in moving sums of a score of unit
+  # length, which the next round would scale up to a score of its own
   floor = n**3 * torch.finfo(v.dtype).eps ** 2
-  return v * ((v * v).sum(-1, keepdim=True) + floor).rsqrt()
+  size = (v * v).sum(-1, keepdim=True)
+  return v * torch.where(size > floor, size.rsqrt(), 0.0)
 
 
 def _ace_round(
@@ -302,7 +303,8 @@ def _pairwise_mcor(x: Tensor) -> Tensor:
   phi = _normalize(at.to(x.dtype).expand(lanes, n))
 
   work = torch.arange(lanes)
-  last = torch.full((1, lanes), math.nan, dtype=x.dtype)
+  # where `tools_stats::ace` starts, so that it can settle on its first round
+  last = torch.full((1, lanes), 1.0 - n / (2.0 * (n - 1)), dtype=x.dtype)
   for _ in range(_ACE_ROUNDS // _ACE_ROUNDS_PER_LOOK):
     trace = []
     for _ in range(_ACE_ROUNDS_PER_LOOK):
