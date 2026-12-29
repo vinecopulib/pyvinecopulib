@@ -542,10 +542,11 @@ For any behavior change:
   pyvinecopulib.sklearn import VineDensity`), not deep internals.
   Underscore-prefixed modules are off limits to tests, with two
   carve-outs. The innermost numeric kernels in `torch/_bicop_fit_tll.py`
-  (`_win_smoother`, `_ace`) are reached directly, because what they guarantee
-  is not observable through the public surface at the precision that matters —
-  a leaking per-lane freeze moves a vine's pdf by less than the arithmetic
-  noise a batched fit has to tolerate, and is unmistakable one call in. Import
+  (`_kernel_sum`, `_pairwise_mcor`) are reached directly, because what they
+  guarantee is not observable through the public surface at the precision that
+  matters — a lane that settles at another's round moves a vine's pdf by less
+  than the arithmetic noise a batched fit has to tolerate, and is unmistakable
+  one call in. Import
   inside the test function, as those do, so the module stays out of collection
   for a torch-free run. And the three plot modules
   (`core/_bicop_plot.py`, `core/_vinecop_plot.py`, `core/_margin_plot.py`)
@@ -1750,17 +1751,6 @@ Key surface:
   resolves the same way it does for a continuous vine.
 - `FitControlsTorchBicop` / `FitControlsTorchVinecop` — fit-time
   dataclasses. Notable knobs:
-  - `compile_fit` — off by default; fuses the bandwidth search's per-pass
-    body with `torch.compile`. The pass is 39 launches over tensors whose
-    arithmetic stays invisible even at `n = 30000`, so fusing it is worth
-    2.0x end to end at `n = 500`, tapering to 1.04x at 30000 and never
-    below 1. Off because the first call compiles for ~5 s and a second lane
-    count for ~8 more — about 500 pair fits to break even, so a loss for one
-    vine and a win for a few dozen. Compiled with `dynamic=True`
-    on purpose: a `d = 20` vine presents 19 lane counts, static shapes
-    would exceed `cache_size_limit` (8) and drop the widest levels back to
-    eager in silence, and raising that limit from a library would reach
-    every other compiled function in the process.
   - `cache_integrals` — default `True`; precomputes three `(m, m)`
     cumulative-trapezoid **prefix** tables (`sy`, `sx`, `p`), from which
     `cdf` / `hfunc*` read their value in closed form. The reconstruction is
@@ -1770,17 +1760,16 @@ Key surface:
     path to summation-order noise — and it carries an exact gradient in
     `values` as well as in `u`. The default is earned on `cdf` and
     `hfunc*`, worth 8x and 2.6x at `n = 1000` and 103x and 4x at
-    `n = 20000`. `hinv*` get **nothing**, which is measured rather than
-    reasoned: there is no `O(1)` lookup, because locating the bracketing
-    cell needs the conditional cumulative along the whole free axis, but that
-    cumulative is exactly what a prefix table holds. Integration is linear, so
+    `n = 20000`. `hinv*` have no `O(1)` lookup, because locating the
+    bracketing cell searches the conditional cumulative along the free axis,
+    but that cumulative is what a prefix table holds. Integration is linear, so
     blending two of its lines is the same quantity as integrating the blended
-    knots -- a gather instead of a trapezoid and a scan, agreeing to 2e-16. So
-    the two cache modes run the same closed-form inversion on a cumulative
-    they reach differently, and agree to rounding rather than exactly. What
-    the gather is worth in time is within 1.2x either way up to `n = 20000`
-    and 1.7x *slower* for `hinv1` at `n = 200000`, so an inversion-bound
-    caller is the one case for turning the cache off.
+    knots, agreeing to 2e-16. So the two cache modes run the same closed-form
+    inversion on a cumulative they reach differently, and agree to rounding
+    rather than exactly. From `2**16` queries on, the search reads `O(sqrt(m))`
+    entries of the table per query in two stages, instead of blending whole
+    lines of it into an `(N, n, m)` strip, which takes fewer launches: on a GPU
+    that is worth about 2x and half the memory at `n = 100000`.
     The tables are buffers, so `_tables` rebuilds them in-graph when `values`
     starts tracking grad after construction.
   - `rect_prob` / `cond_interval_prob` — the two `BicopBase` hooks, overridden
@@ -1867,7 +1856,10 @@ Key surface:
   to convergence as `InterpolationGrid` runs them: a flipped pair evaluates as
   the original only to within the residual left. After 25 passes Newton's
   method on the row and column scalings finishes, as upstream's does, since
-  under strong dependence the passes alone need thousands. Both lanes keep the
+  under strong dependence the passes alone need thousands. A first try after
+  5 passes finishes nearly every fitted grid; on a coarse grid with a small
+  bandwidth it can fail where the second does not, so both are needed. All of
+  it runs on the host, where a few thousand numbers belong. Both lanes keep the
   normalization transposition-equivariant bit for bit: a pass and a Newton step
   each treat rows and columns alike, so a grid and its transpose normalize to
   transposes of each other. A Newton step pins one scaling per block of the
@@ -2046,7 +2038,10 @@ Round-trip / parity properties to preserve when touching numerics:
 - `batched=True` ↔ `batched=False`: numerically equivalent `pdf` /
   `rosenblatt` on the same fitted vine, and **bit-identical**
   `inverse_rosenblatt` -- its waves reorder the cells without changing what
-  any one of them computes, so that one is pinned at `atol=rtol=0`.
+  any one of them computes, so that one is pinned at `atol=rtol=0`. A wave of
+  many queries searches the prefix table where a single pair may blend whole
+  lines of it; the two can differ only where rounding decides on which side of
+  a stretch without mass a quantile falls.
 - `batched_fit=True` ↔ `batched_fit=False`: numerically equivalent, and
   **not** bit-identical on any device — unlike `inverse_rosenblatt` above,
   which is. Batching changes how many elements the bandwidth search's `pow`

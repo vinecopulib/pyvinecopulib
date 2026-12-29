@@ -50,33 +50,12 @@ class FitControlsTorchBicop:
       thing. The search it costs is not what any of these evaluations spend
       their time on -- measured at ``n = 200000``, ``"linear"`` is 1.35x on
       ``pdf`` and within 1.05x on ``cdf`` / ``hfunc*`` / ``hinv*``.
-  compile_fit : bool, default=False
-      *TLL only.* Fuse the bandwidth search's per-pass body with
-      ``torch.compile``. The pass is 39 kernel launches over tensors small
-      enough that the arithmetic is invisible even at ``n = 30000``, so
-      fusing it roughly halves a pair fit: measured 2.0x end to end at
-      ``n = 500``, 1.6x at 5000, 1.4x at 10000, tapering to 1.04x at 30000
-      and never below 1.
-
-      Off by default because the first call compiles for about 5 seconds and
-      a second lane count costs another 8, which only a caller fitting many
-      pairs in one process earns back -- around 500 pair fits at
-      ``n = 2000``, so roughly 60 vines at ``d = 9``. Fitting one vine, it is
-      a large loss. The same trade as
-      ``FitControlsTorchVinecop.compile``, which fuses the evaluation
-      cascades.
-
-      Fusion reorders the arithmetic, so the fitted grid moves by about
-      1e-15 and a lane's iteration count can change -- the outer criterion
-      sits at the float64 noise floor. The ``Bicop`` parity check is
-      unaffected.
   """
 
   # TLL-only
   grid_size: int = 30
   mult: float = 1.0
   grid_type: str = "normal"
-  compile_fit: bool = False
 
   def to_dict(self) -> dict[str, Any]:
     """Return the settings as a plain dictionary.
@@ -152,10 +131,9 @@ default="tau"
       ``True``, including for discrete vines.
 
       What it is worth is ``cdf`` and ``hfunc*``: 8x and 2.6x at ``n = 1000``,
-      103x and 4x at ``n = 20000``. ``hinv*`` read a table only to locate the
-      cell they invert in, and gain nothing -- within 1.2x either way to
-      ``n = 20000``, and 1.7x slower for ``hinv1`` at ``n = 200000``, which is
-      the one reason to turn it off. ``pdf`` does not read the tables at all.
+      103x and 4x at ``n = 20000``. ``hinv*`` read a table to locate the cell
+      they invert in, which gains nothing at ``n = 1000`` and 10x at
+      ``n = 200000`` on a GPU. ``pdf`` does not read the tables at all.
   compile : bool, default=False
       If ``True``, wrap the batched cascades in
       :func:`torch.compile` with ``dynamic=False``. Inductor fuses the

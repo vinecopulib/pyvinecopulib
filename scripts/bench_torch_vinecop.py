@@ -43,14 +43,9 @@ Notes on the fit mode:
 * Timings are per-arm fault-tolerant: a fit that raises records
   ``time_ms = nan`` and a ``# FAILED`` line on stderr rather than losing
   a sweep that runs for hours.
-* Grid memory: the local-likelihood KDE materializes an ``(m^2, n, 2)``
-  tensor, so ``--grid-sizes 64`` at n = 5000 in float64 is ~330 MB per
-  pair fit before temporaries. Mind an 8 GB card.
 * ``--profile-ace`` runs one extra, separately-reported fit under a probe
-  that counts and times the host synchronizations a ``tll`` fit pays.
-  ``.item()`` occurs in the whole installed package in five places, all
-  in ``pyvinecopulib.torch._bicop_fit_tll``, so patching ``torch.Tensor.item``
-  is exact attribution rather than sampling. Reaching into a private
+  that counts and times the host synchronizations of the bandwidth search,
+  by patching ``torch.Tensor.cpu`` for its duration. Reaching into a private
   module is intentional: a bench script may do what the library may not,
   the same rule already written beside ``cache_size_limit`` below.
 
@@ -194,15 +189,13 @@ def _timed_or_nan(fn, repeats: int, sync=None, label: str = "") -> float:
 
 
 class _AceProbe:
-  """Counts the host syncs a `tll` fit pays inside `_ace`, and times them.
+  """Counts and times the host syncs of the `tll` bandwidth search.
 
-  `_ace` drains the device once per iteration of each of its two convergence
-  loops, to ask whether any lane is still live. It reaches the host through
-  `bool(...)` rather than `.item()`, so both are interposed: counting only
-  `.item()` reports zero, and `float()` / `int()` do not appear on this path.
-  `ace_calls` is the number of entries into `_ace`, which is the pair count
-  when fitting edge at a time and the level count when fitting a level at
-  once -- so `sync_calls / ace_calls` is iterations per call either way.
+  The search looks at the host every few rounds, to see which pairs have
+  settled, through `Tensor.cpu`. `ace_calls` is the number of searches, which
+  is the pair count when fitting edge at a time and the level count when
+  fitting a level at once, so `sync_calls / ace_calls` is looks per search
+  either way.
 
   On cuda a sync blocks until every kernel enqueued so far has run, so
   `sync_ms` is the host stall: an *upper* bound on what removing the syncs
@@ -210,10 +203,9 @@ class _AceProbe:
   cpu there is nothing to drain, which is what makes the two devices'
   `sync_ms` worth reading side by side.
 
-  It does not see the other host round trips a pair fit makes -- the
-  `values < 0` precondition on the interpolation grid, and the margin
-  renormalization, which runs on the host for grids this small -- so
-  `sync_ms` is the ACE loops' share specifically, not the total.
+  It does not see the other host round trips a pair fit makes -- the grid
+  checks, the kernel sum's block counts, the margin normalization -- so
+  `sync_ms` is the search's share, not the total.
 
   Every patched attribute is restored on exit.
   """
@@ -224,34 +216,29 @@ class _AceProbe:
     self.ace_calls = 0
 
   def __enter__(self) -> Self:
-    probe = self
-    self._orig_item = torch.Tensor.item
-    self._orig_bool = torch.Tensor.__bool__
-    self._orig_ace = _fit_tll._ace
+    self._orig_cpu = torch.Tensor.cpu
+    self._orig_ace = _fit_tll._pairwise_mcor
 
-    def timed(orig):
-      def wrapper(tensor):
-        t0 = time.perf_counter()
-        out = orig(tensor)
-        probe.sync_ms += 1000.0 * (time.perf_counter() - t0)
-        probe.sync_calls += 1
-        return out
+    def timed_cpu(tensor, *args, **kwargs):
+      t0 = time.perf_counter()
+      out = self._orig_cpu(tensor, *args, **kwargs)
+      self.sync_ms += 1000.0 * (time.perf_counter() - t0)
+      self.sync_calls += 1
+      return out
 
-      return wrapper
+    def probed_ace(*args, **kwargs):
+      self.ace_calls += 1
+      torch.Tensor.cpu = timed_cpu
+      try:
+        return self._orig_ace(*args, **kwargs)
+      finally:
+        torch.Tensor.cpu = self._orig_cpu
 
-    def counted_ace(*args, **kwargs):
-      probe.ace_calls += 1
-      return probe._orig_ace(*args, **kwargs)
-
-    torch.Tensor.item = timed(self._orig_item)
-    torch.Tensor.__bool__ = timed(self._orig_bool)
-    _fit_tll._ace = counted_ace
+    _fit_tll._pairwise_mcor = probed_ace
     return self
 
   def __exit__(self, *exc) -> None:
-    torch.Tensor.item = self._orig_item
-    torch.Tensor.__bool__ = self._orig_bool
-    _fit_tll._ace = self._orig_ace
+    _fit_tll._pairwise_mcor = self._orig_ace
 
 
 def _profile_once(fn, sync=None) -> dict:
@@ -793,12 +780,9 @@ def _validate(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     ap.error("--compile has no effect on --mode fit; drop it")
 
   if args.profile_ace:
-    # Both entry points, since `_ace` uses the second one and an earlier
-    # revision of this probe silently reported zero by watching only the first.
     with _AceProbe() as probe:
-      torch.zeros(1).sum().item()
-      bool(torch.zeros(1).any())
-    if probe.sync_calls != 2:
+      _fit_tll._pairwise_mcor(torch.rand(1, 50, 2, dtype=torch.float64))
+    if probe.sync_calls == 0:
       ap.error("--profile-ace: host syncs are not interposable here")
 
 
