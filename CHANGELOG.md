@@ -10,7 +10,7 @@
 ### New features in `pyvinecopulib`
 
 - Fit a `VinecopBase` subclass a tree level at a time whatever pair class it hosts: one whose pair class fits a stack in one call, as `TorchTllBicop.from_data_batched` does, batches under `batched_fit`, and one hosting `Bicop` fits each level's pairs on a thread pool when `controls.num_threads` exceeds one, bit for bit the serial fit (#369).
-- Fit a `TorchTllBicop` faster on a GPU, for the same grid to rounding wherever its margins converge: on a laptop GPU, a `TorchVinecop` of 10 or 20 variables fits 3-5x faster along a given structure and 2-3x faster with selection, in a third of the memory or less (#407).
+- Fit a `TorchTllBicop` faster on a GPU, for the same grid to rounding wherever its margins converge: on a laptop GPU, a `TorchVinecop` of 10 or 20 variables fits 3-4x faster along a given structure and about 2x faster with selection, in a third of the memory or less (#407).
 - Invert the h-functions of a `TorchTllBicop` with `cache_integrals=True` faster from 65536 queries on: `TorchVinecop.inverse_rosenblatt` and `sample` are about 2x faster at 100000 rows on a laptop GPU, in about half the memory. A result changes only where rounding decides on which side of a stretch without mass a quantile falls (#407).
 
 ### Bug fixes in `pyvinecopulib`

@@ -300,6 +300,18 @@ def integrate_1d_batched(
   return trim(number / denom.clamp_min(_MIN_MASS), TENSOR_NS)
 
 
+def _blend(lo: Tensor, hi: Tensor, t: Tensor) -> Tensor:
+  """``lo`` to ``hi`` at ``t``, to the same bits in every tensor layout.
+
+  ``torch.lerp`` is one launch, which CUDA rounds alike for every element. A
+  CPU build may fuse the multiply and add in its vectorized loop and not in
+  that loop's remainder, so there each operation is rounded on its own.
+  """
+  if t.is_cuda:
+    return torch.lerp(lo, hi, t)
+  return lo * (1.0 - t) + hi * t
+
+
 def _cond_strip(
   values: Tensor,
   cell: Tensor,
@@ -327,7 +339,7 @@ def _cond_strip(
     idx_hi = (cell + 1).unsqueeze(1).expand(n_batch, m, n)
     v_lo = values.gather(dim=2, index=idx_lo).transpose(1, 2)
     v_hi = values.gather(dim=2, index=idx_hi).transpose(1, 2)
-  return torch.lerp(v_lo, v_hi, t).clamp_min(0.0)
+  return _blend(v_lo, v_hi, t).clamp_min(0.0)
 
 
 #: Queries from which :func:`inverse_integrate_1d_batched` searches the prefix
@@ -416,7 +428,7 @@ def inverse_integrate_1d_batched(
 
     def at(table: Tensor, knot: Tensor) -> Tensor:
       flat, lo = table.reshape(-1), start + knot * step
-      return torch.lerp(flat[lo], flat[lo + line], t)
+      return _blend(flat[lo], flat[lo + line], t)
 
     # every `width`-th knot and the last, then the ones between two of those
     width = math.isqrt(m)
