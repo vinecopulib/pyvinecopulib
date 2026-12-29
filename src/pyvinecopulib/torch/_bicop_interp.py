@@ -314,15 +314,11 @@ def normalize_stack(
     previous = torch.where(live, err, previous)
     if k in (_NEWTON_EARLY, _NEWTON_AFTER):
       idx = live.nonzero().squeeze(-1)
-      stepped, converged = _newton_stack(values[idx], w, _NEWTON_STEPS)
+      values[idx], converged = _newton_stack(values[idx], w, _NEWTON_STEPS)
       live[idx] = ~converged
-      if k == _NEWTON_AFTER:
-        # the passes resume from wherever the steps left a grid
-        values[idx] = stepped
-        previous[idx] = math.inf
-        continue
-      # a grid the first try did not finish goes on as if there were none
-      values[idx[converged]] = stepped[converged]
+      # the passes resume from wherever the steps left a grid
+      previous[idx] = math.inf
+      continue
     # reductions rather than batched products, whose kernel, and so whose
     # rounding, can depend on how many grids the stack holds
     r2 = (values * (w / c).unsqueeze(-2)).sum(-1).clamp_min(min_mass)

@@ -1857,10 +1857,9 @@ Key surface:
   the original only to within the residual left. After 25 passes Newton's
   method on the row and column scalings finishes, as upstream's does, since
   under strong dependence the passes alone need thousands. A first try after
-  5 passes finishes nearly every fitted grid; one it does not finish goes on
-  as if it had not been tried, since on a coarse grid with a small bandwidth
-  the method can fail from there and not from the 25th pass. All of it
-  runs on the host, where a few thousand numbers belong. Both lanes keep the
+  5 passes finishes nearly every fitted grid; on a coarse grid with a small
+  bandwidth it can fail where the second does not, so both are needed. All of
+  it runs on the host, where a few thousand numbers belong. Both lanes keep the
   normalization transposition-equivariant bit for bit: a pass and a Newton step
   each treat rows and columns alike, so a grid and its transpose normalize to
   transposes of each other. A Newton step pins one scaling per block of the
