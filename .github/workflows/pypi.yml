@@ -180,11 +180,12 @@ jobs:
         shell: bash
         run: |
           wheel=$(ls wheelhouse/*.whl)
-          unzip -t "$wheel" >/dev/null || {
+          # Python rather than `unzip`, which not every runner image has.
+          python -c 'import sys, zipfile; sys.exit(zipfile.ZipFile(sys.argv[1]).testzip())' "$wheel" || {
             echo "::error file=$wheel::Corrupted or invalid wheel archive"
             exit 1
           }
-          unzip -l "$wheel" | grep -E '(__init__\.pyi|py\.typed)' || {
+          python -m zipfile -l "$wheel" | grep -E '(__init__\.pyi|py\.typed)' || {
             echo "::error ::Expected stub or marker files not found in $wheel"
             exit 1
           }
