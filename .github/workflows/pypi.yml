@@ -142,7 +142,7 @@ jobs:
         # Tracks the lib/vinecopulib pin, except while that pin is a pull-request
         # branch: a SHA only reachable from a branch stops resolving once the
         # branch is deleted, and this one is fetched at run time.
-        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@936a15fcaf83ff7ea722ce8f6cace11c499213c9
+        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@433c4b1ec8bcdb036d9e270299bea2820d60282c
         with:
           os: ${{ matrix.cfg.os }}
           platform: ${{ matrix.cfg.platform }}
@@ -245,7 +245,7 @@ jobs:
       - name: Install C++ dependencies
         id: install-dependencies
         # Same pin as the `build` job.
-        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@936a15fcaf83ff7ea722ce8f6cace11c499213c9
+        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@433c4b1ec8bcdb036d9e270299bea2820d60282c
         with:
           os: ${{ matrix.cfg.os }}
           platform: ${{ matrix.cfg.platform }}
@@ -539,7 +539,7 @@ jobs:
         # Tracks the lib/vinecopulib pin, except while that pin is a pull-request
         # branch: a SHA only reachable from a branch stops resolving once the
         # branch is deleted, and this one is fetched at run time.
-        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@936a15fcaf83ff7ea722ce8f6cace11c499213c9
+        uses: vinecopulib/vinecopulib/.github/actions/install-dependencies@433c4b1ec8bcdb036d9e270299bea2820d60282c
         with:
           os: "ubuntu-latest"
           boost_install_dir: "/home/runner/work"
